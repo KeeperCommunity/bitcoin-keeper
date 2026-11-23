@@ -16,7 +16,7 @@ import idx from 'idx';
 import dbManager from 'src/storage/realm/dbManager';
 import { RealmSchema } from 'src/storage/realm/enum';
 import { EntityKind, VisibilityType } from 'src/services/wallets/enums';
-import { captureError } from 'src/services/sentry';
+import type { Wallet } from 'src/services/wallets/interfaces/wallet';
 import { currentBackupAccountSession } from 'src/services/backup/transport';
 import { refreshWallets, updateRecoveryVisibility } from 'src/store/sagaActions/wallets';
 import BackupModalContent from '../AppSettings/BackupModal';
@@ -35,8 +35,25 @@ import ThemedSvg from 'src/components/ThemedSvg.tsx/ThemedSvg';
 import ThemedColor from 'src/components/ThemedColor/ThemedColor';
 
 function WalletSettings({ route }) {
+  const { wallets } = useWallets();
+  const wallet = wallets.find((item) => item.id === route.params?.wallet?.id);
+  const { translations } = useContext(LocalizationContext);
+  const navigation = useNavigation();
+  if (!wallet) {
+    return (
+      <ScreenWrapper>
+        <WalletHeader
+          title={translations.wallet.walletUnavailable}
+          onPressHandler={() => navigation.navigate('Home')}
+        />
+      </ScreenWrapper>
+    );
+  }
+  return <WalletSettingsContent key={wallet.id} wallet={wallet} />;
+}
+
+function WalletSettingsContent({ wallet }: { wallet: Wallet }) {
   const { colorMode } = useColorMode();
-  const { wallet: walletRoute } = route.params || {};
   const navigation = useNavigation();
   const { showToast } = useToastMessage();
   const [xpubVisible, setXPubVisible] = useState(false);
@@ -46,8 +63,6 @@ function WalletSettings({ route }) {
   const green_modal_button_background = ThemedColor({ name: 'green_modal_button_background' });
   const green_modal_button_text = ThemedColor({ name: 'green_modal_button_text' });
   const green_modal_sec_button_text = ThemedColor({ name: 'green_modal_sec_button_text' });
-  const { wallets } = useWallets();
-  const wallet = wallets.find((item) => item.id === walletRoute.id);
   const walletMnemonic = idx(wallet, (_) => _.derivationDetails.mnemonic);
 
   const { translations } = useContext(LocalizationContext);
@@ -78,7 +93,7 @@ function WalletSettings({ route }) {
           )
             return;
           if (!updated) {
-            showToast(walletTranslation.somethingWentWrong);
+            showToast(walletTranslation.visibilitySaveFailed);
             return;
           }
           showToast(
@@ -90,9 +105,8 @@ function WalletSettings({ route }) {
           navigation.navigate('Home');
         })
       );
-    } catch (error) {
-      captureError(error);
-      showToast(walletTranslation.somethingWentWrong);
+    } catch {
+      showToast(walletTranslation.visibilitySaveFailed);
     }
   };
 

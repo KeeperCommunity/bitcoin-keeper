@@ -9,6 +9,7 @@ import {
   getArchivedVaults,
 } from 'src/utils/service-utilities/utils';
 import useVault from 'src/hooks/useVault';
+import type { Vault } from 'src/services/wallets/interfaces/vault';
 import ScreenWrapper from 'src/components/ScreenWrapper';
 import useTestSats from 'src/hooks/useTestSats';
 import KeeperModal from 'src/components/KeeperModal';
@@ -48,12 +49,40 @@ import ToastErrorIcon from 'src/assets/images/toast_error.svg';
 import ThemedSvg from 'src/components/ThemedSvg.tsx/ThemedSvg';
 import ThemedColor from 'src/components/ThemedColor/ThemedColor';
 function VaultSettings({ route }) {
+  const vaultId = route.params?.vaultId;
+  const { allVaults, activeVault: vault } = useVault({ includeArchived: true, vaultId });
+  const { translations } = useContext(LocalizationContext);
+  const navigation = useNavigation();
+  if (!vaultId || !vault) {
+    return (
+      <ScreenWrapper>
+        <WalletHeader
+          title={translations.wallet.walletUnavailable}
+          onPressHandler={() => navigation.navigate('Home')}
+        />
+      </ScreenWrapper>
+    );
+  }
+  return (
+    <VaultSettingsContent
+      key={vault.id}
+      vault={vault}
+      allVaults={allVaults}
+      exportConfig={route.params?.exportConfig}
+    />
+  );
+}
+
+function VaultSettingsContent({ vault, allVaults, exportConfig }: {
+  vault: Vault;
+  allVaults: Vault[];
+  exportConfig?: boolean;
+}) {
+  const vaultId = vault.id;
   const dispatch = useDispatch();
   const { colorMode } = useColorMode();
   const isDarkMode = colorMode === 'dark';
   const navigation = useNavigation();
-  const { vaultId } = route.params;
-  const { allVaults, activeVault: vault } = useVault({ includeArchived: true, vaultId });
   const TestSatsComponent = useTestSats({ wallet: vault });
   const [vaultDetailVisible, setVaultDetailVisible] = useState(false);
   const { translations } = useContext(LocalizationContext);
@@ -69,7 +98,7 @@ function VaultSettings({ route }) {
 
   const hasArchivedVaults = getArchivedVaults(allVaults, vault).length > 0;
   const [needHelpModal, setNeedHelpModal] = useState(false);
-  const [walletConfigModal, setWalletConfigModal] = useState(route?.params?.exportConfig || false);
+  const [walletConfigModal, setWalletConfigModal] = useState(exportConfig || false);
   const [visible, setVisible] = React.useState(false);
   const { session } = Platform.OS === 'android' ? useContext(HCESessionContext) : {};
   const [importExportLabelsModal, setImportExportLabelsModal] = useState(false);
@@ -122,7 +151,7 @@ function VaultSettings({ route }) {
           )
             return;
           if (!updated) {
-            showToast(walletText.somethingWentWrong, <ToastErrorIcon />);
+            showToast(walletText.visibilitySaveFailed, <ToastErrorIcon />);
             return;
           }
           showToast(
@@ -134,8 +163,8 @@ function VaultSettings({ route }) {
           navigation.navigate('Home');
         })
       );
-    } catch (error) {
-      console.log(error);
+    } catch {
+      showToast(walletText.visibilitySaveFailed, <ToastErrorIcon />);
     }
   };
 

@@ -138,6 +138,19 @@ for (const [kind, archived] of [
   });
 }
 
+for (const kind of ['Wallet', 'Vault']) {
+  test(kind + ': refresh with an earlier snapshot preserves the new visibility', async () => {
+    const f = refreshFixture(kind);
+    const refreshing = f.refresh();
+    await f.waitForSync();
+    f.collections[kind][0].presentationData.visibility = 'HIDDEN';
+    f.complete();
+    assert.equal(await refreshing, true);
+    assert.equal(f.collections[kind][0].specs.balances.unconfirmed, 1000);
+    assert.equal(f.collections[kind][0].presentationData.visibility, 'HIDDEN');
+  });
+}
+
 test('refresh marks recoverable address counters pending after Realm persistence', async () => {
   const f = refreshFixture('Wallet');
   const originAppId = f.app.id;
@@ -174,6 +187,7 @@ test('refresh marks recoverable address counters pending after Realm persistence
   transport.observeBackupAccount(originAppId);
   transport.setBackupUploadGuard((id) => id === f.app.id);
   const automatic = loadModule('src/services/backup/automatic.ts', {
+    'src/services/wallets/enums': enums,
     'src/storage/realm/realm': { getDatabase: () => database },
     'src/storage/realm/enum': schema,
     'src/utils/service-utilities/config': { RELAY: 'fixture/' },

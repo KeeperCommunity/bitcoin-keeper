@@ -202,8 +202,13 @@ function ManageWallets() {
   const isWallet = selectedWallet?.entityKind === EntityKind.WALLET;
   const isUSDTWallet = selectedWallet?.entityKind === EntityKind.USDT_WALLET;
 
+  const unhideSession = useRef<number | undefined>(undefined);
   const onProceed = () => {
     if (passwordMode === PasswordMode.DEFAULT) {
+      if (!selectedWallet) return;
+      if (selectedWallet.entityKind !== EntityKind.USDT_WALLET &&
+          unhideSession.current !== currentBackupAccountSession()) return;
+      unhideSession.current = undefined;
       updateWalletVisibility(selectedWallet, false);
     }
     if (passwordMode === PasswordMode.SHOWALL) {
@@ -306,12 +311,13 @@ function ManageWallets() {
         dispatch(updateRecoveryVisibility(id, isWallet ? EntityKind.WALLET : EntityKind.VAULT,
           visibilityType, (updated) => {
             if (activeRealmAppId() !== appId || currentBackupAccountSession() !== session) return;
-            if (!updated) showToast('Failed to update wallet visibility', <ToastErrorIcon />);
+            if (!updated) showToast(walletText.visibilitySaveFailed, <ToastErrorIcon />);
             else if (!hide) showToast(errorText.walletUnhidden, <TickIcon />);
           }));
       }
     } catch (error) {
-      captureError(error);
+      if (isUSDTWallet) captureError(error);
+      else showToast(walletText.visibilitySaveFailed, <ToastErrorIcon />);
     }
   };
 
@@ -464,6 +470,7 @@ function ManageWallets() {
               visibilityToggle={() => {
                 setSelectedWallet(item);
                 if (item.presentationData.visibility === VisibilityType.HIDDEN) {
+                  unhideSession.current = currentBackupAccountSession();
                   setPasswordMode(PasswordMode.DEFAULT);
                   setConfirmPassVisible(true);
                 } else {

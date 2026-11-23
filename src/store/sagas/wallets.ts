@@ -45,7 +45,11 @@ import {
   markBackupMutation,
 } from 'src/services/backup/transport';
 import type { BackupWriteIntent } from 'src/services/backup/intent';
-import { beginBackupLocalOperation, commitBackupLocalOperation } from 'src/services/backup/automatic';
+import {
+  beginBackupLocalOperation,
+  commitBackupLocalOperation,
+  commitRecoveryVisibility,
+} from 'src/services/backup/automatic';
 import SigningServer from 'src/services/backend/SigningServer';
 import WalletOperations from 'src/services/wallets/operations';
 import WalletUtilities from 'src/services/wallets/operations/utils';
@@ -1705,10 +1709,9 @@ function* updateVaultDetailsWorker({ payload, originAppId, originBackupAccountSe
 
 export const updateVaultDetailsWatcher = createWatcher(updateVaultDetailsWorker, UPDATE_VAULT_DETAILS);
 
-// Hiding an entity changes its encrypted recovery record. The local change and
-// revisioned upload must share one producer before a later Delete can proceed.
 export function* updateRecoveryVisibilityWorker({
-  payload, originAppId, originBackupAccountSession, originBackupWriteIntent, onLocalComplete,
+  payload, originAppId: sourceAppId, originBackupAccountSession: requestSession,
+  originBackupWriteIntent, onLocalComplete,
 }: {
   payload: {
     entityId: string;
@@ -1720,14 +1723,14 @@ export function* updateRecoveryVisibilityWorker({
   originBackupWriteIntent?: BackupWriteIntent;
   onLocalComplete?: (updated: boolean) => void;
 }) {
-  const sourceAppId = originAppId || currentWalletAccountId();
-  const requestSession = originBackupAccountSession ?? currentBackupAccountSession();
+  if (!sourceAppId || requestSession === undefined) return false;
   let localCommitted = false;
   const reportLocalCommit = (updated: boolean) => {
     try {
+      assertWalletAccount(sourceAppId, requestSession);
       onLocalComplete?.(updated);
-    } catch (error) {
-      captureError(error);
+    } catch {
+      // An old screen or account must not consume the result.
     }
   };
   try {
@@ -1735,23 +1738,17 @@ export function* updateRecoveryVisibilityWorker({
     const schema = payload.entityKind === EntityKind.VAULT
       ? RealmSchema.Vault : payload.entityKind === EntityKind.WALLET
       ? RealmSchema.Wallet : undefined;
-    if (!schema || ![VisibilityType.DEFAULT, VisibilityType.HIDDEN].includes(payload.visibility))
-      throw new Error('Invalid recovery visibility change');
-    const operation = beginBackupLocalOperation(sourceAppId, originBackupWriteIntent, requestSession);
-    const committedOperation = commitBackupLocalOperation(operation, (localRealm) => {
-      const stored = localRealm.objectForPrimaryKey(schema, payload.entityId);
-      if (!stored) throw new Error('Recovery visibility target is missing');
-      stored.presentationData = {
-        ...(getJSONFromRealmObject(stored) as unknown as Wallet | Vault).presentationData,
-        visibility: payload.visibility,
-      };
-    });
-    if (!committedOperation.committed) throw new Error('Local recovery visibility update failed');
-    localCommitted = true;
+    if (!schema) throw new Error('Invalid visibility target');
+    const committedOperation = commitRecoveryVisibility(
+      sourceAppId, requestSession, schema, payload.entityId, payload.visibility, originBackupWriteIntent
+    );
     assertWalletAccount(sourceAppId, requestSession);
-    reportLocalCommit(true);
+    localCommitted = committedOperation.committed;
+    reportLocalCommit(localCommitted);
+    if (!committedOperation.intent) return localCommitted;
+    assertWalletAccount(sourceAppId, requestSession);
     const stored = dbManager.getObjectById(schema, payload.entityId);
-    if (!stored) throw new Error('Committed recovery visibility target is missing');
+    if (!stored) return localCommitted;
     if (schema === RealmSchema.Vault)
       yield call(updateVaultImageWorker, {
         payload: { vault: getJSONFromRealmObject(stored) as unknown as Vault, isUpdate: true },

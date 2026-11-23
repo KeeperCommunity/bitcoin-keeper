@@ -384,6 +384,8 @@
     "sendingFrom": "Sending From",
     "advanced": "Advanced",
     "walletDeatilsUpdated": "Wallet details updated",
+    "walletUnavailable": "Esta cartera no está disponible",
+    "visibilitySaveFailed": "No se pudo confirmar el cambio de visibilidad. Vuelve a abrir Administrar carteras y comprueba el estado antes de intentarlo de nuevo.",
     "walletHiddenSuccessMessage": "Wallet hidden successfully. Unhide it anytime from App Settings > Manage Wallets",
     "somethingWentWrong": "Something went wrong!",
     "mnemonicDoesNotExist": "Mnemonic doesn't exists",

@@ -1,6 +1,8 @@
 /* eslint-disable no-await-in-loop -- CAS fanout must use each acknowledged revision in order. */
 import realmDatabase from 'src/storage/realm/realm';
 import config from 'src/utils/service-utilities/config';
+import { VisibilityType } from 'src/services/wallets/enums';
+import type { Wallet } from 'src/services/wallets/interfaces/wallet';
 import { RealmSchema } from 'src/storage/realm/enum';
 import { generateEncryptionKey, hash256 } from 'src/utils/service-utilities/encryption';
 import { getKeyUID } from 'src/utils/utilities';
@@ -130,19 +132,24 @@ setBackupLocalEvidenceProvider(() => {
     fingerprint: state.capture.fingerprint,
   };
 });
+class BackupCaptureUnavailable extends Error {}
+
+function captureBeforeBackupOperation(appId: string) {
+  try {
+    return local();
+  } catch {
+    clearVerifiedRemoteRevision(appId);
+    notifyBackupReconciliation(appId);
+    throw new BackupCaptureUnavailable('Committed recovery account unavailable');
+  }
+}
+
 export function beginBackupLocalOperation(
   appId: string,
   origin?: BackupWriteIntent,
   originSession = currentBackupAccountSession()
 ): BackupLocalOperation {
-  let state: ReturnType<typeof local>;
-  try {
-    state = local();
-  } catch {
-    clearVerifiedRemoteRevision(appId);
-    notifyBackupReconciliation(appId);
-    throw new Error('Committed recovery account unavailable');
-  }
+  const state = captureBeforeBackupOperation(appId);
   if (
     state.capture.app.id !== appId ||
     originSession !== currentBackupAccountSession() ||
@@ -216,45 +223,53 @@ export function completeBackupLocalOperation(
   notifyBackupReconciliation(op.appId);
   return Object.freeze({ committed: true, intent });
 }
+
+function writeBackupLocalOperation(
+  op: BackupLocalOperation,
+  write: (database: any) => void,
+  captureBefore = local
+): BackupLocalOperation {
+  if (!operations.has(op)) throw new Error('Missing originating recovery operation');
+  operations.delete(op);
+  if (Object.prototype.toString.call(write) === '[object AsyncFunction]')
+    throw new Error('Recovery commit must be synchronous');
+  const before = captureBefore();
+  if (
+    before.database !== op.database ||
+    before.capture.app.id !== op.appId ||
+    op.accountSession !== currentBackupAccountSession() ||
+    op.consentEpoch !== backupConsentEpoch(op.appId) ||
+    !canAccessBackupAccount(op.appId, true)
+  ) {
+    throw new Error('Recovery account changed before local write');
+  }
+  // An intervening local change can still be followed by a local-first save;
+  // it cannot grant upload authority to this older operation.
+  const current =
+    before.generation === op.generation && before.capture.fingerprint === op.before.fingerprint;
+  realmDatabase.writeTransaction(op.database, () => {
+    const result: any = write(op.database);
+    if (result?.then) throw new Error('Realm recovery commits must be synchronous');
+    if (
+      op.accountSession !== currentBackupAccountSession() ||
+      op.consentEpoch !== backupConsentEpoch(op.appId) ||
+      realmDatabase.getDatabase() !== op.database ||
+      op.database.objects(RealmSchema.KeeperApp)[0]?.id !== op.appId ||
+      !canAccessBackupAccount(op.appId, true)
+    )
+      throw new Error('Recovery account changed before local commit');
+  });
+  const completed = current ? op : Object.freeze({ ...op, fresh: false });
+  managedCommits.add(completed);
+  return completed;
+}
+
 export function commitBackupLocalOperation(
   op: BackupLocalOperation,
   write: (database: any) => void
 ): BackupLocalCommit {
   try {
-    if (!operations.has(op)) throw new Error('Missing originating recovery operation');
-    operations.delete(op);
-    if (Object.prototype.toString.call(write) === '[object AsyncFunction]')
-      throw new Error('Recovery commit must be synchronous');
-    const before = local();
-    if (
-      before.database !== op.database ||
-      before.capture.app.id !== op.appId ||
-      op.accountSession !== currentBackupAccountSession() ||
-      op.consentEpoch !== backupConsentEpoch(op.appId) ||
-      !canAccessBackupAccount(op.appId, true)
-    ) {
-      clearVerifiedRemoteRevision(op.appId);
-      notifyBackupReconciliation(op.appId);
-      return Object.freeze({ committed: false });
-    }
-    // An intervening local change can still be followed by a local-first save;
-    // it cannot grant upload authority to this older operation.
-    const current =
-      before.generation === op.generation && before.capture.fingerprint === op.before.fingerprint;
-    realmDatabase.writeTransaction(op.database, () => {
-      const result: any = write(op.database);
-      if (result?.then) throw new Error('Realm recovery commits must be synchronous');
-      if (
-        op.accountSession !== currentBackupAccountSession() ||
-        op.consentEpoch !== backupConsentEpoch(op.appId) ||
-        realmDatabase.getDatabase() !== op.database ||
-        op.database.objects(RealmSchema.KeeperApp)[0]?.id !== op.appId ||
-        !canAccessBackupAccount(op.appId, true)
-      )
-        throw new Error('Recovery account changed before local commit');
-    });
-    const completed = current ? op : Object.freeze({ ...op, fresh: false });
-    managedCommits.add(completed);
+    const completed = writeBackupLocalOperation(op, write);
     return completeBackupLocalOperation(completed, true);
   } catch {
     clearVerifiedRemoteRevision(op.appId);
@@ -262,6 +277,82 @@ export function commitBackupLocalOperation(
     return Object.freeze({ committed: false });
   }
 }
+
+// Visibility is reversible. A missing recovery image can prevent a protected upload,
+// but the selected account can still save this single field in its own Realm.
+export function commitRecoveryVisibility(
+  appId: string,
+  session: number,
+  schema: RealmSchema.Wallet | RealmSchema.Vault,
+  id: string,
+  visibility: VisibilityType,
+  origin?: BackupWriteIntent
+): BackupLocalCommit {
+  if (
+    !appId || !id || (schema !== RealmSchema.Wallet && schema !== RealmSchema.Vault) ||
+    (visibility !== VisibilityType.HIDDEN && visibility !== VisibilityType.DEFAULT)
+  ) throw new Error('Invalid visibility request');
+
+  const database = realmDatabase.getDatabase();
+  const consent = backupConsentEpoch(appId);
+  const assertOwner = () => {
+    if (
+      database !== realmDatabase.getDatabase() ||
+      database.objects(RealmSchema.KeeperApp)[0]?.id !== appId ||
+      session !== currentBackupAccountSession() || consent !== backupConsentEpoch(appId) ||
+      !canAccessBackupAccount(appId, true)
+    ) throw new Error('Visibility account changed');
+  };
+  assertOwner();
+  if (database.isInTransaction) throw new Error('Visibility requires a committed Realm');
+  const target = () => database.objectForPrimaryKey<Pick<Wallet, 'id' | 'presentationData'>>(schema, id);
+  const write = () => {
+    assertOwner();
+    const stored = target();
+    if (!stored?.presentationData) throw new Error('Visibility target unavailable');
+    // Replacing the embedded value also notifies the collection used by Home and Settings.
+    stored.presentationData = { ...clone(stored.presentationData), visibility };
+    assertOwner();
+  };
+  let receipt: BackupLocalCommit | undefined;
+  try {
+    let completed: BackupLocalOperation | undefined;
+    if (origin) {
+      try {
+        const operation = beginBackupLocalOperation(appId, origin, session);
+        if (operation.database !== database) throw new Error('Visibility database changed');
+        completed = writeBackupLocalOperation(operation, write, () =>
+          captureBeforeBackupOperation(appId)
+        );
+      } catch (error) {
+        // Both capture points precede the transaction. Never retry a failed write.
+        if (!(error instanceof BackupCaptureUnavailable)) throw error;
+      }
+    }
+    if (completed) {
+      try {
+        receipt = completeBackupLocalOperation(completed, true);
+      } catch {
+        // The write committed. A failed post-commit image cannot provide upload proof.
+      }
+    } else {
+      realmDatabase.writeTransaction(database, write);
+    }
+    if (!receipt?.intent) {
+      clearVerifiedRemoteRevision(appId);
+      notifyBackupReconciliation(appId);
+    }
+    assertOwner();
+    if (database.isInTransaction || target()?.presentationData?.visibility !== visibility)
+      throw new Error('Saved visibility could not be confirmed');
+    return receipt?.intent ? receipt : Object.freeze({ committed: true });
+  } catch (error) {
+    clearVerifiedRemoteRevision(appId);
+    notifyBackupReconciliation(appId);
+    throw error;
+  }
+}
+
 function assertProof(intent: BackupWriteIntent, proof: Proof, explicit = false) {
   const state = local();
   if (

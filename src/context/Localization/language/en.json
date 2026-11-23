@@ -396,6 +396,8 @@
     "sendingFrom": "Sending From",
     "advanced": "Advanced",
     "walletDeatilsUpdated": "Wallet details updated",
+    "walletUnavailable": "This wallet is unavailable",
+    "visibilitySaveFailed": "Could not confirm the visibility change. Reopen Manage Wallets and check before trying again.",
     "walletHiddenSuccessMessage": "Wallet hidden successfully. Unhide it anytime from App Settings > Manage Wallets",
     "somethingWentWrong": "Something went wrong!",
     "mnemonicDoesNotExist": "Mnemonic doesn't exists",
