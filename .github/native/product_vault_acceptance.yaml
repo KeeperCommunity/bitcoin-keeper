@@ -192,6 +192,7 @@ name: Real visible hidden and archived Vault Mobile key references
     file: product_vault_metric.js
     env:
       STAGE: real_two_of_two_vault_created
+- runFlow: product_mobile_wallet_visibility.yaml
 - waitForAnimationToEnd:
     timeout: 10000
 - tapOn:

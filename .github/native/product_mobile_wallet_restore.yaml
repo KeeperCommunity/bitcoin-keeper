@@ -1,0 +1,100 @@
+# Shared postcondition for both entry points. Reopen the installed app with its
+# existing Realm before revealing the hidden row and again after restoring it.
+appId: ${APP_ID}
+---
+- extendedWaitUntil:
+    visible:
+      id: home_visible_wallet_count_1
+    timeout: 30000
+- assertVisible: '(?:Multi-key, )?2(?: of |-of-)2, R5 Reference Vault'
+- assertNotVisible: '(?:Hot Wallet, Single-Key, )?Mobile Wallet'
+# Observe a sync cycle on Home. An offline or too-fast fixture that never
+# exposes the native indicator cannot establish the refresh assertion.
+- extendedWaitUntil:
+    notVisible:
+      id: modal_loading
+    timeout: 60000
+- swipe:
+    from:
+      id: home_visible_wallet_count_1
+    direction: DOWN
+    waitToSettleTimeoutMs: 1
+- extendedWaitUntil:
+    visible:
+      id: modal_loading
+    timeout: 30000
+- extendedWaitUntil:
+    notVisible:
+      id: modal_loading
+    timeout: 60000
+# The Home screen exposes the sync overlay, but no per-request result marker.
+- assertVisible:
+    id: home_visible_wallet_count_1
+- assertVisible: '(?:Multi-key, )?2(?: of |-of-)2, R5 Reference Vault'
+- assertNotVisible: '(?:Hot Wallet, Single-Key, )?Mobile Wallet'
+- stopApp
+- launchApp
+- extendedWaitUntil:
+    visible: Enter your passcode
+    timeout: 60000
+- runFlow: product_vault_pin.yaml
+- runFlow: product_dismiss_recovery_reminder.yaml
+- extendedWaitUntil:
+    visible:
+      id: home_visible_wallet_count_1
+    timeout: 60000
+- assertVisible: '(?:Multi-key, )?2(?: of |-of-)2, R5 Reference Vault'
+- assertNotVisible: '(?:Hot Wallet, Single-Key, )?Mobile Wallet'
+- runFlow: product_open_manage_wallets.yaml
+- assertVisible: R5 Reference Vault
+- assertNotVisible: Mobile Wallet
+- assertNotVisible:
+    id: btnUnhide
+- tapOn: Show hidden wallets
+- extendedWaitUntil:
+    visible:
+      id: modal_passcode_verify
+    timeout: 30000
+- runFlow: product_vault_pin.yaml
+- extendedWaitUntil:
+    notVisible:
+      id: modal_passcode_verify
+    timeout: 30000
+- extendedWaitUntil:
+    visible: Mobile Wallet
+    timeout: 30000
+# The fixture contains exactly one hidden wallet. Revealing it only exposes the
+# chip. Restoring its visibility requires a second passcode verification.
+- tapOn:
+    id: btnUnhide
+- extendedWaitUntil:
+    visible:
+      id: modal_passcode_verify
+    timeout: 30000
+# The fixture's known wrong PIN must leave the confirmation open.
+- repeat:
+    times: 4
+    commands:
+      - tapOn:
+          id: key_0
+- tapOn: Proceed
+- extendedWaitUntil:
+    visible: Incorrect Passcode, Try Again!
+    timeout: 30000
+- assertVisible:
+    id: modal_passcode_verify
+- assertNotVisible: Wallet is now unhidden
+- runFlow: product_vault_pin.yaml
+- extendedWaitUntil:
+    visible: Wallet is now unhidden
+    timeout: 30000
+- extendedWaitUntil:
+    notVisible:
+      id: btnUnhide
+    timeout: 30000
+- stopApp
+- runFlow:
+    file: product_vault_login.yaml
+    env:
+      WALLET_COUNT: '2'
+- assertVisible: '(?:Multi-key, )?2(?: of |-of-)2, R5 Reference Vault'

@@ -1,0 +1,14 @@
+appId: ${APP_ID}
+---
+- tapOn:
+    id: home_tab_more
+- scrollUntilVisible:
+    element:
+      id: btn_setting_Manage Wallets
+    direction: DOWN
+    timeout: 30000
+- tapOn:
+    id: btn_setting_Manage Wallets
+- extendedWaitUntil:
+    visible: Show hidden wallets
+    timeout: 30000

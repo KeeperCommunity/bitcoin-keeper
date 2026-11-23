@@ -1,0 +1,38 @@
+# Called on the owned Testnet product fixture with exactly one ordinary wallet
+# and one distinct vault. Each round restores both before the vault proof resumes.
+appId: ${APP_ID}
+---
+- assertVisible:
+    id: home_visible_wallet_count_2
+- tapOn: '(?:Hot Wallet, Single-Key, )?Mobile Wallet'
+- tapOn:
+    id: wallet_details_settings
+- scrollUntilVisible:
+    element:
+      id: btn_setting_Hide wallet
+    direction: DOWN
+    timeout: 30000
+- tapOn:
+    id: btn_setting_Hide wallet
+- extendedWaitUntil:
+    visible: 'Wallet hidden successfully\. Unhide it anytime from App Settings > Manage Wallets'
+    timeout: 30000
+- runFlow: product_mobile_wallet_restore.yaml
+- runFlow: product_open_manage_wallets.yaml
+- assertVisible: Mobile Wallet
+- assertVisible: R5 Reference Vault
+# Manage Wallets lists ordinary wallets before vaults. Only the ordinary
+# wallet's Hide chip lies between the two row titles.
+- tapOn:
+    id: btnHide
+    below: Mobile Wallet
+    above: R5 Reference Vault
+- extendedWaitUntil:
+    notVisible: Mobile Wallet
+    timeout: 30000
+- assertVisible: R5 Reference Vault
+- tapOn:
+    id: btn_back
+- tapOn:
+    id: home_tab_wallets
+- runFlow: product_mobile_wallet_restore.yaml
