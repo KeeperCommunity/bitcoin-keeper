@@ -287,7 +287,7 @@ export function commitRecoveryVisibility(
   id: string,
   visibility: VisibilityType,
   origin?: BackupWriteIntent
-): BackupLocalCommit {
+): BackupLocalCommit & { reconciliationNotificationFailed?: boolean } {
   if (
     !appId || !id || (schema !== RealmSchema.Wallet && schema !== RealmSchema.Vault) ||
     (visibility !== VisibilityType.HIDDEN && visibility !== VisibilityType.DEFAULT)
@@ -338,14 +338,22 @@ export function commitRecoveryVisibility(
     } else {
       realmDatabase.writeTransaction(database, write);
     }
+    let reconciliationNotificationFailed = false;
     if (!receipt?.intent) {
       clearVerifiedRemoteRevision(appId);
-      notifyBackupReconciliation(appId);
+      try {
+        notifyBackupReconciliation(appId);
+      } catch {
+        // Keep the baseline invalid. The caller can mark this account pending after readback.
+        reconciliationNotificationFailed = true;
+      }
     }
     assertOwner();
     if (database.isInTransaction || target()?.presentationData?.visibility !== visibility)
       throw new Error('Saved visibility could not be confirmed');
-    return receipt?.intent ? receipt : Object.freeze({ committed: true });
+    return receipt?.intent
+      ? receipt
+      : Object.freeze({ committed: true, reconciliationNotificationFailed });
   } catch (error) {
     clearVerifiedRemoteRevision(appId);
     notifyBackupReconciliation(appId);

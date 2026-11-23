@@ -149,6 +149,7 @@ import {
   hideDeletingKeyModal,
   showKeyDeletedSuccessModal,
   isAutomaticCloudBackupEnabled,
+  commitBackupInspection,
   invalidateBackupRepair,
   setPendingAllBackup,
 } from '../reducers/bhr';
@@ -1743,6 +1744,19 @@ export function* updateRecoveryVisibilityWorker({
       sourceAppId, requestSession, schema, payload.entityId, payload.visibility, originBackupWriteIntent
     );
     assertWalletAccount(sourceAppId, requestSession);
+    if (committedOperation.reconciliationNotificationFailed) {
+      const phase = store.getState().bhr.backupRepairStateByAppId?.[sourceAppId];
+      try {
+        yield put(commitBackupInspection({
+          appId: sourceAppId,
+          phase: phase && phase !== 'verified' ? phase : 'unverified',
+          pending: true,
+        }));
+      } catch {
+        // A throwing store subscriber cannot undo the saved visibility or restore backup proof.
+      }
+      assertWalletAccount(sourceAppId, requestSession);
+    }
     localCommitted = committedOperation.committed;
     reportLocalCommit(localCommitted);
     if (!committedOperation.intent) return localCommitted;

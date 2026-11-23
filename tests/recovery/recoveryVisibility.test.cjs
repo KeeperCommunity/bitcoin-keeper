@@ -7,11 +7,16 @@ const path = require('node:path');
 const os = require('node:os');
 const vm = require('node:vm');
 const ts = require('typescript');
-const { call } = require('redux-saga/effects');
+const { call, put } = require('redux-saga/effects');
 const { runSaga } = require('redux-saga');
 const { loadModule, image, encryption } = require('./helpers.cjs');
 const { functions, enums } = require('./sagaHarness.cjs');
 
+const bhr = loadModule('src/store/reducers/bhr.ts', {
+  'src/models/enums/BHR': loadModule('src/models/enums/BHR.ts'),
+  'src/storage': { reduxStorage: {} },
+  'redux-persist': { persistReducer: (_config, reducer) => reducer },
+});
 const { RealmSchema } = loadModule('src/storage/realm/enum.ts');
 const { updateRecoveryVisibility } = loadModule('src/store/sagaActions/wallets.ts', {
   'src/services/wallets/enums': enums,
@@ -44,8 +49,13 @@ function fixture(t, kind = 'Wallet') {
   const disk = () => JSON.parse(fs.readFileSync(filename, 'utf8'));
   const save = () => fs.writeFileSync(filename, JSON.stringify(rows));
   save();
-  const state = { storage: { appId }, settings: { bitcoinNetworkType: 'MAINNET' } };
+  const state = { storage: { appId }, settings: { bitcoinNetworkType: 'MAINNET' },
+    bhr: bhr.default(undefined, { type: 'init' }) };
   const faults = {};
+  const dispatch = (action) => {
+    state.bhr = bhr.default(state.bhr, action);
+    faults.afterDispatch?.();
+  };
   const calls = { writes: 0, captures: 0, pending: [], uploads: [], callbacks: [] };
   const database = {
     objects: (schema) => rows[schema] || [],
@@ -104,7 +114,7 @@ function fixture(t, kind = 'Wallet') {
     return { backupConfirmed: false };
   };
   const scope = {
-    ...automatic, ...enums, ...transport, RealmSchema, call,
+    ...automatic, ...enums, ...transport, RealmSchema, call, put, commitBackupInspection: bhr.commitBackupInspection,
     dbManager: { getObjectByIndex: () => rows.KeeperApp[0], getObjectById: database.objectForPrimaryKey },
     store: { getState: () => state }, getJSONFromRealmObject: copy,
     updateVaultImageWorker: backupBoundary, updateAppImageWorker: backupBoundary,
@@ -112,7 +122,7 @@ function fixture(t, kind = 'Wallet') {
   evaluate(worker, scope);
   const run = (visibility, overrides = {}, onLocalComplete = (value) => calls.callbacks.push(value)) => {
     const action = updateRecoveryVisibility('same-id', kind.toUpperCase(), visibility, onLocalComplete);
-    return runSaga({}, scope.updateRecoveryVisibilityWorker, {
+    return runSaga({ dispatch }, scope.updateRecoveryVisibilityWorker, {
       ...action, originAppId: state.storage.appId, originBackupAccountSession: transport.currentBackupAccountSession(),
       originBackupWriteIntent: transport.captureBackupWriteIntent(appId), ...overrides,
     }).toPromise();
@@ -126,7 +136,7 @@ function fixture(t, kind = 'Wallet') {
   };
   return {
     kind, rows: () => rows, database, storage, transport, automatic, state, faults, calls, run, scope,
-    syntheticBaseline, disk, save, reopen: () => { rows = disk(); },
+    syntheticBaseline, disk, save, dispatch, reopen: () => { rows = disk(); },
     persisted: () => disk()[kind][0]?.presentationData.visibility,
   };
 }
@@ -199,6 +209,69 @@ for (const kind of ['Wallet', 'Vault']) {
     });
   }
 }
+for (const [kind, hadProof, phase] of [['Wallet', false, 'conflict'], ['Vault', true, 'verified']]) {
+  test(kind + ' keeps local success and backup pending when the reconciliation observer throws', async (t) => {
+    const f = fixture(t, kind);
+    if (hadProof) f.syntheticBaseline();
+    f.dispatch(bhr.commitBackupInspection({ appId, phase, pending: false }));
+    const notified = [];
+    f.transport.setBackupReconciliationHandler(() => {
+      notified.push(f.persisted());
+      throw new Error('Synthetic reconciliation observer failure');
+    });
+    const result = await f.run('HIDDEN');
+    assert.ok(notified.length > 0 && notified.every(value => value === 'HIDDEN'));
+    assert.deepEqual([f.persisted(), f.calls.writes, f.calls.uploads.length], ['HIDDEN', 1, 0]);
+    assert.equal(result, true);
+    assert.deepEqual(f.calls.callbacks, [true]);
+    assert.equal(f.automatic.isBackupVerificationCurrent(appId), false);
+    assert.equal(f.transport.captureBackupWriteIntent(appId), undefined);
+    assert.equal(f.state.bhr.pendingAllBackupByAppId[appId], true);
+    assert.equal(f.state.bhr.backupRepairCompletedByAppId[appId], false);
+    assert.equal(f.state.bhr.backupRepairStateByAppId[appId], hadProof ? 'unverified' : 'conflict');
+  });
+}
+
+test('pending-state subscribers cannot falsify local success or deliver it to a later session', async (t) => {
+  for (const switchSession of [false, true]) {
+    const f = fixture(t);
+    f.transport.setBackupReconciliationHandler(() => { throw new Error('Synthetic observer failure'); });
+    f.faults.afterDispatch = () => {
+      if (switchSession) {
+        f.transport.observeBackupAccount('disposable-B');
+        f.transport.observeBackupAccount(appId);
+      }
+      throw new Error('Synthetic subscriber failure after reducer');
+    };
+    assert.equal(await f.run('HIDDEN'), !switchSession);
+    assert.equal(f.persisted(), 'HIDDEN');
+    assert.deepEqual(f.calls.callbacks, switchSession ? [] : [true]);
+    assert.equal(f.state.bhr.pendingAllBackupByAppId[appId], true);
+    assert.equal(f.transport.captureBackupWriteIntent(appId), undefined);
+    assert.equal(f.calls.uploads.length, 0);
+    assert.equal(f.calls.writes, 1);
+  }
+});
+
+test('an observer exception cannot hide a failed readback or deliver an old-session callback', async (t) => {
+  for (const fault of ['discard', 'session']) {
+    const f = fixture(t);
+    f.faults.discard = fault === 'discard';
+    f.transport.setBackupReconciliationHandler(() => {
+      if (fault === 'session') {
+        f.transport.observeBackupAccount('disposable-B');
+        f.transport.observeBackupAccount(appId);
+      }
+      throw new Error('Synthetic reconciliation observer failure');
+    });
+    assert.equal(await f.run('HIDDEN'), false);
+    assert.equal(f.persisted(), fault === 'discard' ? 'DEFAULT' : 'HIDDEN');
+    assert.deepEqual(f.calls.callbacks, fault === 'discard' ? [false] : []);
+    assert.equal(f.calls.uploads.length, 0);
+    assert.equal(f.calls.writes, 1);
+  }
+});
+
 test('wrong account, old A session and missing origin cannot write or deliver a stale callback', async (t) => {
   const f = fixture(t);
   const oldSession = f.transport.currentBackupAccountSession();
