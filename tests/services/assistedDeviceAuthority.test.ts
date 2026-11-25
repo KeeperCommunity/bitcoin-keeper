@@ -12,6 +12,7 @@ import { TESTNET4_GENESIS_HASH } from 'src/services/assistedMultisig/trialEligib
 jest.mock('react-native-config', () => ({
   KEEPER_ASSISTED_TESTNET: 'true',
   ENVIRONMENT: 'ASSISTED_TESTNET',
+  RELAY: 'http://127.0.0.1:1/',
 }));
 jest.mock('react-native-device-info', () => ({ getBundleId: jest.fn() }));
 jest.mock('react-native-blob-util', () => ({ config: jest.fn() }));

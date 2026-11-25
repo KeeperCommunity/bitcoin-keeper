@@ -45,6 +45,7 @@ const DEPENDENCIES = [
   'showKeyDeletedSuccessModal',
   'relaySignersUpdateFail',
   'Relay',
+  'selectKeeperRegistration',
   'WalletUtilities',
   'setupRecoveryKeySigningKey',
   'addNewWalletsWorker',

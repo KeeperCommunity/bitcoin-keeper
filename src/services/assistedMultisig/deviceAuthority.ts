@@ -1,6 +1,5 @@
 import { AppState, NativeModules } from 'react-native';
-import Config from 'react-native-config';
-import DeviceInfo from 'react-native-device-info';
+import { assistedBuildKind } from './trialBuild';
 import BlobUtil from 'react-native-blob-util';
 import RNFS from 'react-native-fs';
 import { Buffer } from 'buffer';
@@ -25,12 +24,7 @@ import {
 import { randomName } from './deviceDocuments';
 
 export function isIsolatedTrialBuild() {
-  return (
-    DeviceInfo.getBundleId() === trialBundleId &&
-    Config.KEEPER_ASSISTED_TESTNET === 'true' &&
-    Config.ENVIRONMENT === 'ASSISTED_TESTNET' &&
-    !!NativeModules.KeeperAssistedTestnetMobileKey
-  );
+  return assistedBuildKind() === 'isolated';
 }
 
 export function createTrialDeviceAuthority() {

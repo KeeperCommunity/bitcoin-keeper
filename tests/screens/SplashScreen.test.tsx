@@ -1,6 +1,14 @@
 import React from 'react';
 import renderer, { act } from 'react-test-renderer';
 
+import { NativeModules } from 'react-native';
+import Config from 'react-native-config';
+import DeviceInfo from 'react-native-device-info';
+import { trialBundleId } from '../../src/services/assistedMultisig/trialEligibility';
+
+jest.mock('react-native-config', () => ({}));
+jest.mock('react-native-device-info', () => ({ getBundleId: jest.fn() }));
+
 const mockHasPin = jest.fn();
 const mockDispatch = jest.fn();
 const mockSetUseTor = jest.fn();
@@ -86,6 +94,11 @@ beforeEach(() => {
   mockSettings = { torEnbled: false, themeMode: 'LIGHT', bitcoinNetworkType: 'MAINNET' };
   mockColorMode = 'light';
   mockDev = false;
+  (DeviceInfo.getBundleId as jest.Mock).mockReturnValue('io.hexawallet.keeper');
+  delete NativeModules.KeeperAssistedTestnetMobileKey;
+  delete Config.ENVIRONMENT;
+  delete Config.KEEPER_ASSISTED_TESTNET;
+  delete Config.RELAY;
   mockEvents.length = 0;
   mockDispatch.mockReset().mockImplementation(() => mockEvents.push('dispatch'));
   mockSetUseTor.mockReset().mockImplementation(() => mockEvents.push('tor'));
@@ -201,6 +214,41 @@ test.each([false, true])(
     expect(mockSetUseTor).toHaveBeenCalledWith(true);
   }
 );
+
+function configureTrial() {
+  (global as any).__DEV__ = false;
+  (DeviceInfo.getBundleId as jest.Mock).mockReturnValue(trialBundleId);
+  NativeModules.KeeperAssistedTestnetMobileKey = {};
+  Object.assign(Config, {
+    ENVIRONMENT: 'ASSISTED_TESTNET',
+    KEEPER_ASSISTED_TESTNET: 'true',
+    RELAY: 'http://127.0.0.1:1/',
+  });
+}
+
+test('starts the dedicated release-mode fixture on Testnet before reading credentials', async () => {
+  configureTrial();
+  mockSettings.bitcoinNetworkType = undefined;
+  await mount();
+  expect(mockDispatch.mock.calls).toEqual([
+    [{ type: 'DEFAULT_WALLET', payload: { networkType: 'TESTNET', created: true } }],
+    [{ type: 'NETWORK', networkType: 'TESTNET' }],
+  ]);
+  expect(mockEvents.indexOf('credentials')).toBeGreaterThan(mockEvents.lastIndexOf('dispatch'));
+  expect(navigation.replace).toHaveBeenCalledWith('Login', { relogin: false });
+});
+
+test.each(['mainnet', 'wrong host', 'missing bridge'])('blocks invalid trial startup (%s)', async (cause) => {
+  configureTrial();
+  mockSettings.bitcoinNetworkType = cause === 'mainnet' ? 'MAINNET' : undefined;
+  if (cause === 'wrong host') Config.RELAY = 'https://unapproved.invalid/';
+  if (cause === 'missing bridge') delete NativeModules.KeeperAssistedTestnetMobileKey;
+  await mount();
+  expect(mockDispatch).not.toHaveBeenCalled();
+  expect(mockHasPin).not.toHaveBeenCalled();
+  expect(navigation.replace).not.toHaveBeenCalled();
+  expect(visibleDialogs()).toHaveLength(1);
+});
 
 test('rerendering preserves the selected network and does not read credentials again', async () => {
   mockSettings.bitcoinNetworkType = 'TESTNET';

@@ -51,6 +51,24 @@ function freshInstallFixture(options = {}) {
   f.scope.bip39.generateMnemonic = () => 'disposable setup fixture';
   f.scope.WalletUtilities.getDerivationPath = () => "m/84'/1'/0'";
   f.scope.LoginMethod = { BIOMETRIC: 'BIOMETRIC' };
+  const trialKind = options.trialKind || 'ordinary';
+  const fixtureFetch = async (method, url, headers, body) => {
+    assert.equal(method, 'POST');
+    assert.equal(url, 'http://127.0.0.1:8765/createNewApp');
+    assert.deepEqual(Object.keys(JSON.parse(body)).sort(), ['appID', 'fcmToken', 'publicId']);
+    options.onRegistration?.(f);
+    return {
+      info: () => ({ status: 200 }),
+      text: () => JSON.stringify({ created: options.fixtureCreated !== false }),
+    };
+  };
+  f.scope.selectKeeperRegistration = loadModule('src/services/assistedMultisig/trialRegistration.ts', {
+    './trialBuild': { assistedBuildKind: () => trialKind },
+    'src/services/wallets/enums': enums,
+    'react-native': { Platform: { OS: 'android' } },
+    'react-native-device-info': { getVersion: () => '2.6.6' },
+    'react-native-blob-util': { config: () => ({ fetch: fixtureFetch }) },
+  }).selectKeeperRegistration;
   f.scope.Relay.createNewApp = async () => {
     options.onRelay?.(f);
     return { created: true };
@@ -154,6 +172,42 @@ for (const network of [enums.NetworkType.MAINNET, enums.NetworkType.TESTNET]) {
     assert.equal(f.calls.length, 0, 'fresh setup must keep automatic backup off');
   });
 }
+
+test('isolated signup persists its normal account, default wallet and key only on confirmation', async () => {
+  for (const created of [true, false]) {
+    let requests = 0;
+    const f = freshInstallFixture({
+      trialKind: 'isolated', fixtureCreated: created, onRegistration: () => { requests++; },
+      onRelay: () => assert.fail('ordinary Relay must stay disabled'),
+    });
+    await f.setup();
+    assert.equal(requests, 1);
+    assert.equal(f.writes.some(({ schema }) => schema === 'KeeperApp'), created);
+    assert.equal(Boolean(f.state.storage.appCreated), created);
+    assert.equal(f.collections.Wallet.length, Number(created));
+    assert.equal(f.collections.Signer.length, Number(created));
+    assert.equal(f.actions.some(({ type }) => type === 'setAppCreationError'), !created);
+  }
+});
+
+test('a scope change during isolated signup cannot persist the previous account', async () => {
+  const f = freshInstallFixture({ trialKind: 'isolated', onRegistration: (current) => current.switchToB() });
+  await f.setup();
+  assert.deepEqual(f.writes.slice(f.switchWriteIndex), []);
+  assert.deepEqual(f.actions.slice(f.switchActionIndex), []);
+});
+
+test('an invalid trial or a mainnet trial cannot send registration or create an account', async () => {
+  for (const options of [{ trialKind: 'invalid' }, { trialKind: 'isolated', network: enums.NetworkType.MAINNET }]) {
+    let requests = 0;
+    const increment = () => { requests++; };
+    const f = freshInstallFixture({ ...options, onRelay: increment, onRegistration: increment });
+    await f.setup();
+    assert.equal(requests, 0);
+    assert.deepEqual(f.writes, []);
+    assert.equal(f.actions.some(({ type }) => type === 'setAppCreationError'), true);
+  }
+});
 
 test('fresh Testnet setup -> one Receive Test Sats request persists a visible balance in the same session', async () => {
   const f = freshInstallFixture();

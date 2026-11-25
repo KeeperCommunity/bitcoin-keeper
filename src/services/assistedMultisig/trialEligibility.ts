@@ -1,5 +1,6 @@
 import { NetworkType } from 'src/services/wallets/enums';
 
+export const trialBundleId = 'io.hexawallet.keeper.assistedtestnet';
 export const R6_TESTNET_TRIAL_CAPABILITY = 'r6-assisted-multisig-testnet-trial-v1' as const;
 export const TESTNET4_GENESIS_HASH =
   '00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043';

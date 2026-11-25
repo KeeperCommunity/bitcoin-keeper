@@ -15,7 +15,7 @@ import Animated, {
 import { windowHeight, windowWidth } from 'src/constants/responsive';
 import { useDispatch } from 'react-redux';
 import config from 'src/utils/service-utilities/config';
-import { NetworkType } from 'src/services/wallets/enums';
+import { initialOnboardingNetwork } from 'src/services/assistedMultisig/trialBuild';
 import { changeBitcoinNetwork } from 'src/store/sagaActions/settings';
 import { setDefaultWalletCreated } from 'src/store/reducers/storage';
 import ThemedSvg from 'src/components/ThemedSvg.tsx/ThemedSvg';
@@ -39,18 +39,13 @@ function SplashScreen({ navigation }) {
   const readPending = useRef(true);
   const mounted = useRef(false);
   const progress = useSharedValue(0);
+  const startupNetwork = initialOnboardingNetwork(bitcoinNetworkType, config.isDevMode());
+  const startupAllowed = !!startupNetwork;
 
   useEffect(() => {
-    if (!bitcoinNetworkType) {
-      dispatch(
-        setDefaultWalletCreated({
-          networkType: config.isDevMode() ? NetworkType.TESTNET : NetworkType.MAINNET,
-          created: true,
-        })
-      );
-      dispatch(
-        changeBitcoinNetwork(config.isDevMode() ? NetworkType.TESTNET : NetworkType.MAINNET)
-      );
+    if (!bitcoinNetworkType && startupNetwork) {
+      dispatch(setDefaultWalletCreated({ networkType: startupNetwork, created: true }));
+      dispatch(changeBitcoinNetwork(startupNetwork));
     }
   }, []);
 
@@ -81,6 +76,11 @@ function SplashScreen({ navigation }) {
           }
         : undefined;
     const navigateToApp = async () => {
+      if (!startupAllowed) {
+        readPending.current = false;
+        setStartupError(true);
+        return;
+      }
       let hasCreds;
       try {
         observeStartupBoundary('CREDENTIAL_PROBE_ENTERED');
@@ -116,7 +116,7 @@ function SplashScreen({ navigation }) {
     return () => {
       current = false;
     };
-  }, [attempt, navigation]);
+  }, [attempt, navigation, startupAllowed]);
 
   const retryStartup = () => {
     if (!mounted.current || readPending.current) return;

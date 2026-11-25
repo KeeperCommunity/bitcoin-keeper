@@ -199,6 +199,7 @@ async function runFeatures({
       store: { getState: () => state, dispatch },
       getJSONFromRealmObject: (item) => (item.toJSON ? item.toJSON() : item),
       Relay: { createNewApp: async () => ({ created: online }) },
+      selectKeeperRegistration: (_network, ordinaryRegistration) => ordinaryRegistration,
       WalletUtilities: { getDerivationPath: () => "m/84'/1'/0'" },
       setupRecoveryKeySigningKey: () => recovery,
       addNewWalletsWorker: function* () {

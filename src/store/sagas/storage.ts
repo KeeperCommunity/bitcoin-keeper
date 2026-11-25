@@ -12,6 +12,7 @@ import crypto from 'crypto';
 import dbManager from 'src/storage/realm/dbManager';
 import realm from 'src/storage/realm/realm';
 import Relay from 'src/services/backend/Relay';
+import { selectKeeperRegistration } from 'src/services/assistedMultisig/trialRegistration';
 import config from 'src/utils/service-utilities/config';
 import { setupRecoveryKeySigningKey } from 'src/hardware/signerSetup';
 import { DelayedPolicyUpdate, DelayedTransaction } from 'src/models/interfaces/AssistedKeys';
@@ -56,6 +57,7 @@ export function* setupKeeperAppWorker({ payload, originBackupWriteIntent }: {
       bitcoinNetworkType: state.settings.bitcoinNetworkType,
       selectedAppId: state.storage.appId,
     }));
+    const register = selectKeeperRegistration(bitcoinNetworkType, Relay.createNewApp);
     const sourceRealm = realm.getDatabase();
     let expectedAppId = selectedAppId;
     const { appName, fcmToken }: { appName: string; fcmToken: string } = payload;
@@ -106,7 +108,7 @@ export function* setupKeeperAppWorker({ payload, originBackupWriteIntent }: {
       imageEncryptionKey = generateEncryptionKey(entropy.toString('hex'));
     }
     assertCurrentSetupScope();
-    const response = yield call(Relay.createNewApp, publicId, appID, fcmToken);
+    const response = yield call(register, publicId, appID, fcmToken);
     assertCurrentSetupScope();
 
     if (response && response.created) {

@@ -1,8 +1,8 @@
 import { Buffer } from 'buffer';
 import * as bitcoin from 'bitcoinjs-lib';
-import { TESTNET4_GENESIS_HASH } from './trialEligibility';
+import { TESTNET4_GENESIS_HASH, trialBundleId } from './trialEligibility';
 
-export const trialBundleId = 'io.hexawallet.keeper.assistedtestnet';
+export { trialBundleId };
 export type Provision = Readonly<{
   accountId: string;
   serviceOrigin: string;
