@@ -1,6 +1,7 @@
 import BIP32Factory from 'bip32';
 import * as bitcoin from 'bitcoinjs-lib';
 import { Buffer } from 'buffer';
+import { createAssistedTestnetEnrollment } from 'src/services/assistedMultisig/testnetEnrollment';
 import {
   createAssistedTestnetService,
   type AssistedTestnetRequestAuthority,
@@ -395,5 +396,93 @@ describe('Assisted testnet service contract candidate', () => {
       enrolled.coSign({ ...test.spend, prevouts: [{ ...prevouts[0], satoshis: 99_000 }] })
     ).rejects.toThrow('does not match the verified prevout');
     expect(test.post).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('Assisted testnet public enrollment checkpoint', () => {
+  const verificationToken = '012345';
+
+  it('returns a public draft only after exact network enrollment and local readback', async () => {
+    const test = fixture();
+    let value: string | null = null;
+    const storage = {
+      read: jest.fn(async () => value),
+      write: jest.fn(async (_scope: unknown, draft: string) => {
+        expect(test.post.mock.calls.map(([request]) => new URL(request.url).pathname)).toEqual([
+          '/v3/setupSigner',
+          '/v3/validateSingerSetup',
+          '/v3/enrollAssistedWallet',
+        ]);
+        value = draft;
+      }),
+    };
+    const workflow = createAssistedTestnetEnrollment({
+      authority: { getTrialContext: test.getContext, post: test.post },
+      storage,
+    });
+    const issued = await workflow.issue(restrictions);
+    const result = await issued.verifyAndSave({
+      policy: test.policy,
+      reviewedDescriptor: test.descriptor,
+      verificationToken,
+    });
+    expect(result).toEqual({
+      enrollmentVerified: true,
+      publicDraft: expect.objectContaining({ descriptor: test.descriptor, policy: test.policy }),
+    });
+    expect(storage.read).toHaveBeenCalledTimes(3);
+    expect(storage.write).toHaveBeenCalledTimes(1);
+    expect(value).not.toContain(verificationToken);
+    expect(value).not.toContain(test.setupData.verification.verifier);
+    expect(result).not.toHaveProperty('coSign');
+    expect(result).not.toHaveProperty('walletReady');
+  });
+
+  it('stops a conflicting local draft before the authenticator and remote enrollment', async () => {
+    const test = fixture();
+    const storage = {
+      read: jest.fn(async () => 'a different local draft'),
+      write: jest.fn(),
+    };
+    const workflow = createAssistedTestnetEnrollment({
+      authority: { getTrialContext: test.getContext, post: test.post },
+      storage,
+    });
+    const issued = await workflow.issue(restrictions);
+    await expect(
+      issued.verifyAndSave({
+        policy: test.policy,
+        reviewedDescriptor: test.descriptor,
+        verificationToken,
+      })
+    ).rejects.toThrow('Stored Assisted testnet draft does not match');
+    expect(test.post).toHaveBeenCalledTimes(1);
+    expect(storage.write).not.toHaveBeenCalled();
+  });
+
+  it('leaves enrollment unverified if the approved account session changes during local read', async () => {
+    const test = fixture();
+    const storage = {
+      read: jest.fn(async () => {
+        const current = test.getContext();
+        test.setContext({ ...current, session: { ...current.session, id: 'replacement-session' } });
+        return null;
+      }),
+      write: jest.fn(),
+    };
+    const workflow = createAssistedTestnetEnrollment({
+      authority: { getTrialContext: test.getContext, post: test.post },
+      storage,
+    });
+    const issued = await workflow.issue(restrictions);
+    await expect(
+      issued.verifyAndSave({
+        policy: test.policy,
+        reviewedDescriptor: test.descriptor,
+        verificationToken,
+      })
+    ).rejects.toThrow('draft context changed');
+    expect(test.post).toHaveBeenCalledTimes(1);
+    expect(storage.write).not.toHaveBeenCalled();
   });
 });
