@@ -1,7 +1,7 @@
 import React from 'react';
 import { Box, useColorMode, View } from '@gluestack-ui/themed-native-base';
 import Text from 'src/components/KeeperText';
-import { StyleSheet , TouchableOpacity} from 'react-native';
+import { StyleSheet, TouchableOpacity } from 'react-native';
 import { hp, windowWidth, wp } from 'src/constants/responsive';
 import CircleIconWrapper from 'src/components/CircleIconWrapper';
 import usePlan from 'src/hooks/usePlan';
@@ -18,6 +18,7 @@ interface SettingCardItemProps {
   isDiamond?: boolean;
   isHodler?: boolean;
   showDot?: boolean;
+  testID?: string;
   onPress?: () => void;
   onRightPress?: () => void;
 }
@@ -28,6 +29,7 @@ interface SettingCardProps {
   header?: string;
   titleColor?: string;
   subtitleColor?: string;
+  allowFontScaling?: boolean;
   items: SettingCardItemProps[];
 }
 
@@ -36,6 +38,7 @@ const SettingCard: React.FC<SettingCardProps> = ({
   borderColor,
   titleColor,
   subtitleColor,
+  allowFontScaling = false,
   header,
   items,
 }) => {
@@ -48,6 +51,8 @@ const SettingCard: React.FC<SettingCardProps> = ({
       {header && (
         <Box style={{ paddingHorizontal: wp(21) }}>
           <Text
+            accessibilityRole="header"
+            allowFontScaling={allowFontScaling}
             color={isDarkMode ? `${colorMode}.headerWhite` : `${colorMode}.BrownNeedHelp`}
             fontSize={14}
             semiBold
@@ -76,7 +81,9 @@ const SettingCard: React.FC<SettingCardProps> = ({
               <TouchableOpacity
                 onPress={applyDiamondCheck ? itemPressHandler : null}
                 disabled={!applyDiamondCheck}
-                testID={`btn_setting_${item.title}`}
+                testID={item.testID ?? `btn_setting_${item.title}`}
+                accessibilityLabel={item.rightIcon ? undefined : item.title}
+                accessibilityHint={item.rightIcon ? undefined : item.description}
               >
                 <Box style={styles.Container}>
                   <Box style={styles.document}>
@@ -101,7 +108,7 @@ const SettingCard: React.FC<SettingCardProps> = ({
                             ? titleColor ?? `${colorMode}.balanceText`
                             : `${colorMode}.secondaryLightGrey`
                         }
-                        allowFontScaling={!!item.expandDescription}
+                        allowFontScaling={allowFontScaling || !!item.expandDescription}
                         fontSize={14}
                         medium
                         style={styles.title}
@@ -112,8 +119,8 @@ const SettingCard: React.FC<SettingCardProps> = ({
                         <Text
                           style={styles.content}
                           fontSize={12}
-                          allowFontScaling={!!item.expandDescription}
-                          numberOfLines={item.expandDescription ? undefined : 2}
+                          allowFontScaling={allowFontScaling || !!item.expandDescription}
+                          numberOfLines={allowFontScaling || item.expandDescription ? undefined : 2}
                           color={
                             applyDiamondCheck ? subtitleColor : `${colorMode}.secondaryLightGrey`
                           }

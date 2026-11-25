@@ -15,7 +15,6 @@ import DarkModeIcon from 'src/assets/images/dark-mode-icom.svg';
 import CloudBackupIcon from 'src/assets/images/cloud-backup-icon.svg';
 import GeneralPRIcon from 'src/assets/images/general-pref-icon.svg';
 import AppSetIcon from 'src/assets/images/app-settng.svg';
-import ManageKeyIcon from 'src/assets/images/setting-manage-wallet-icon.svg';
 import ManageWalletIcon from 'src/assets/images/setting-hidden-Key-icon.svg';
 import CanaryIcon from 'src/assets/images/bird-white.svg';
 import PlebIcon from 'src/assets/images/plebIcon.svg';
@@ -29,7 +28,6 @@ import DiamondGreenSub from 'src/assets/images/DiamondHands-green-sub-icon.svg';
 import DiamondWhiteSub from 'src/assets/images/DiamondHands-white-sub-iocn.svg';
 import KeeperPrivateIcon from 'src/assets/images/KeeperPrivateIcon.svg';
 import KeeperPrivateIconWhite from 'src/assets/images/KeeperPrivateIconWhite.svg';
-import PrivateManageWallet from 'src/assets/privateImages/manage-wallet-icon.svg';
 import MultiUserIcon from 'src/assets/images/MultiUserIcon.svg';
 import InheritanceDocumentIcon from 'src/assets/images/inheritanceDocumentIcon.svg';
 import ConciergeWhite from 'src/assets/images/faqWhiteIcon.svg';
@@ -291,14 +289,7 @@ export const useSettingKeeper = () => {
     },
   ];
 
-  const General = [
-    {
-      title: 'Advisors',
-      description: 'Get expert advice',
-      icon: <ConciergeWhite width={15} height={15} />,
-      onPress: () => navigation.navigate('Advisors'),
-      isDiamond: false,
-    },
+  const preferences = [
     {
       title: settings.DarkMode,
       description: settings.DarkModeSubTitle,
@@ -321,26 +312,8 @@ export const useSettingKeeper = () => {
       onPress: () => navigation.navigate('ChangeLanguage'),
       isDiamond: false,
     },
-    {
-      title: settings.appSetting,
-      description: settings.appSettingDesc,
-      icon: <AppSetIcon width={11} height={14} />,
-      onPress: () => navigation.navigate('SettingApp'),
-      isDiamond: false,
-    },
-  ].filter(Boolean);
-  const keysAndwallet = [
-    {
-      title: common.manageKeys,
-      description: common.manageKeysDesc,
-      icon: isOnL4 ? (
-        <PrivateManageWallet width={14} height={14} />
-      ) : (
-        <ManageKeyIcon width={14} height={14} />
-      ),
-      onPress: () => navigation.dispatch(CommonActions.navigate('DeleteKeys')),
-      isDiamond: false,
-    },
+  ];
+  const walletManagement = [
     {
       title: walletText.ManageWallets,
       description: walletText.ManageWalletsDesc,
@@ -353,8 +326,6 @@ export const useSettingKeeper = () => {
       description: inheritancePlanning.canaryWalletDesp,
       icon: <CanaryIcon width={14} height={14} />,
       rightIcon: isOnL2Above ? null : <UpgradeIcon width={64} height={20} />,
-      // onRightPress: () => navigation.navigate('ChoosePlan'),
-      onRightPress: {},
       onPress: () => navigation.navigate('CanaryWallets'),
       isDiamond: false,
       isHodler: true,
@@ -390,19 +361,21 @@ export const useSettingKeeper = () => {
       isDiamond: false,
     },
   ];
-  const appSetting = [
+  const networkEntry = [
+    {
+      title: settings.connectivityTitle,
+      description: settings.connectivityDescription,
+      icon: <AppSetIcon width={11} height={14} />,
+      onPress: () => navigation.navigate('SettingApp'),
+      testID: 'btn_setting_App Settings',
+    },
+  ];
+  const networkSettings = [
     {
       title: common.serverSettings,
       description: settings.nodeSettingsSubtitle,
       icon: <SettingServerIcon width={16} height={11} />,
       onPress: () => navigation.navigate('NodeSettings'),
-      isDiamond: false,
-    },
-    {
-      title: settings.SecurityAndLogin,
-      description: settings.SecurityAndLoginSubtitle,
-      icon: <SettingAppIcon width={9} height={16} />,
-      onPress: () => navigation.navigate('PrivacyAndDisplay'),
       isDiamond: false,
     },
     {
@@ -412,19 +385,33 @@ export const useSettingKeeper = () => {
       onPress: () => navigation.navigate('TorSettings'),
       isDiamond: false,
     },
+  ];
+  const securityAndPrivacy = [
     {
-      title: settings.VersionHistory,
-      description: settings.VersionHistorySubTitle,
-      icon: <SettingHistoryIcon width={16.5} height={16} />,
-      onPress: () => navigation.navigate('AppVersionHistory'),
-      isDiamond: false,
+      title: settings.SecurityAndLogin,
+      description: settings.SecurityAndLoginSubtitle,
+      icon: <SettingAppIcon width={9} height={16} />,
+      onPress: () => navigation.navigate('PrivacyAndDisplay'),
     },
     {
       title: settings.multiUserTitle,
       description: settings.multiUserSubTitle,
       icon: <MultiUserIcon width={14} height={14} />,
       onPress: () => navigation.dispatch(CommonActions.navigate('MultiUserScreen')),
-      isDiamond: false,
+    },
+  ];
+  const supportAndDiagnostics = [
+    {
+      title: settings.VersionHistory,
+      description: settings.VersionHistorySubTitle,
+      icon: <SettingHistoryIcon width={16.5} height={16} />,
+      onPress: () => navigation.navigate('AppVersionHistory'),
+    },
+    {
+      title: 'Advisors',
+      description: 'Get expert advice',
+      icon: <ConciergeWhite width={15} height={15} />,
+      onPress: () => navigation.navigate('Advisors'),
     },
   ];
   const inheritanceDocument = [
@@ -564,10 +551,13 @@ export const useSettingKeeper = () => {
   return {
     BackupFeedback,
     BackAndRecovery,
-    General,
-    keysAndwallet,
+    preferences,
+    securityAndPrivacy,
+    networkEntry,
+    networkSettings,
+    walletManagement,
+    supportAndDiagnostics,
     Tips,
-    appSetting,
     inheritanceDocument,
     confirmPass,
     setConfirmPass,

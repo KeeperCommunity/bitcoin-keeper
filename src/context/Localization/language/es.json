@@ -1006,6 +1006,14 @@
     "modalSubtitle": "Keep the other Keeper App ready"
   },
   "settings": {
+    "appPreferencesGroup": "Preferencias de la aplicación",
+    "securityPrivacyGroup": "Seguridad y privacidad",
+    "networkNodeGroup": "Red y nodos",
+    "connectivityTitle": "Configuración de red",
+    "connectivityDescription": "Red de Bitcoin, servidores Electrum y Tor",
+    "walletManagementGroup": "Gestión de carteras",
+    "supportDiagnosticsGroup": "Ayuda y diagnóstico",
+    "aboutGroup": "Información y avisos legales",
     "KeysWallets": "Keys and Wallets",
     "UseBiometricSubTitle": "Use {0} to login to the app",
     "NoBiometricSubTitle": "Your device doesn't support biometrics",

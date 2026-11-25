@@ -16,7 +16,7 @@ import NosterDarkIcon from 'src/assets/images/noster-white.svg';
 import Telegram from 'src/assets/images/Telegram.svg';
 import TelegramDark from 'src/assets/images/Telegram-white.svg';
 import { hp, windowWidth, wp } from 'src/constants/responsive';
-import { CommonActions, useNavigation } from '@react-navigation/native';
+import { useNavigation } from '@react-navigation/native';
 import SettingModal from './Component/SettingModal';
 import { useSettingKeeper } from 'src/hooks/useSettingKeeper';
 import ActivityIndicatorView from 'src/components/AppActivityIndicator/ActivityIndicatorView';
@@ -29,16 +29,18 @@ const KeeperSettings = ({ route }) => {
   const { colorMode } = useColorMode();
   const navigation = useNavigation();
   const { translations } = useContext(LocalizationContext);
-  const { signer: signerText, inheritancePlanning, settings, common } = translations;
+  const { inheritancePlanning, settings, common } = translations;
   const {
     BackAndRecovery,
     BackupFeedback,
-    General,
-    keysAndwallet,
+    preferences,
+    securityAndPrivacy,
+    networkEntry,
+    walletManagement,
+    supportAndDiagnostics,
     Tips,
     confirmPass,
     setConfirmPass,
-    planData,
     DeleteBackupModal,
   } = useSettingKeeper();
 
@@ -57,6 +59,16 @@ const KeeperSettings = ({ route }) => {
   );
   const dispatch = useDispatch();
 
+  const groups = [
+    { key: 'backup', header: inheritancePlanning.backupRecovery, items: BackAndRecovery },
+    { key: 'preferences', header: settings.appPreferencesGroup, items: preferences },
+    { key: 'security', header: settings.securityPrivacyGroup, items: securityAndPrivacy },
+    { key: 'network', header: settings.networkNodeGroup, items: networkEntry },
+    { key: 'wallets', header: settings.walletManagementGroup, items: walletManagement },
+    { key: 'support', header: settings.supportDiagnosticsGroup, items: supportAndDiagnostics },
+    { key: 'tips', header: common.tips, items: Tips },
+  ];
+
   return (
     <ScrollView showsVerticalScrollIndicator={false}>
       <PlebContainer
@@ -72,35 +84,27 @@ const KeeperSettings = ({ route }) => {
         showDot={false}
       />
       {BackupFeedback}
-      <SettingCard
-        header={inheritancePlanning.backupRecovery}
-        subtitleColor={`${colorMode}.balanceText`}
-        backgroundColor={`${colorMode}.textInputBackground`}
-        borderColor={`${colorMode}.separator`}
-        items={BackAndRecovery}
-      />
-      <SettingCard
-        header={settings.General}
-        subtitleColor={`${colorMode}.balanceText`}
-        backgroundColor={`${colorMode}.textInputBackground`}
-        borderColor={`${colorMode}.separator`}
-        items={General}
-      />
-      <SettingCard
-        header={settings.KeysWallets}
-        subtitleColor={`${colorMode}.balanceText`}
-        backgroundColor={`${colorMode}.textInputBackground`}
-        borderColor={`${colorMode}.separator`}
-        items={keysAndwallet}
-      />
-      <SettingCard
-        header={common.tips}
-        subtitleColor={`${colorMode}.balanceText`}
-        backgroundColor={`${colorMode}.textInputBackground`}
-        borderColor={`${colorMode}.separator`}
-        items={Tips}
-      />
+      {groups.map(({ key, header, items }) => (
+        <SettingCard
+          key={key}
+          header={header}
+          subtitleColor={`${colorMode}.balanceText`}
+          backgroundColor={`${colorMode}.textInputBackground`}
+          borderColor={`${colorMode}.separator`}
+          items={items}
+          allowFontScaling
+        />
+      ))}
       <Box backgroundColor={`${colorMode}.primaryBackground`}>
+        <Text
+          accessibilityRole="header"
+          allowFontScaling
+          semiBold
+          color={`${colorMode}.balanceText`}
+          style={styles.footerHeading}
+        >
+          {settings.aboutGroup}
+        </Text>
         <Box style={styles.bottomNav}>
           <NavButton
             icon={colorMode === 'dark' ? <TelegramDark /> : <Telegram />}
@@ -119,7 +123,12 @@ const KeeperSettings = ({ route }) => {
           />
         </Box>
 
-        <Text style={styles.disclaimer} color={`${colorMode}.termsText`} testID="disclaimer">
+        <Text
+          allowFontScaling
+          style={styles.disclaimer}
+          color={`${colorMode}.termsText`}
+          testID="disclaimer"
+        >
           {common.disclaimer}
         </Text>
 
@@ -129,6 +138,7 @@ const KeeperSettings = ({ route }) => {
             testID="btn_termsCondition"
           >
             <Text
+              allowFontScaling
               style={styles.bottomLinkText}
               color={`${colorMode}.termsText`}
               testID="text_termsCondition"
@@ -136,12 +146,12 @@ const KeeperSettings = ({ route }) => {
               {common.TermsConditions}
             </Text>
           </Pressable>
-          <Text color={`${colorMode}.termsText`}>|</Text>
           <Pressable
             onPress={() => openLink(`${KEEPER_WEBSITE_BASE_URL}/privacy-policy/`)}
             testID="btn_privacyPolicy"
           >
             <Text
+              allowFontScaling
               style={styles.bottomLinkText}
               color={`${colorMode}.termsText`}
               testID="text_privacyPolicy"
@@ -165,6 +175,11 @@ const KeeperSettings = ({ route }) => {
 export default KeeperSettings;
 
 const styles = StyleSheet.create({
+  footerHeading: {
+    marginHorizontal: wp(21),
+    marginBottom: hp(18),
+    fontSize: 14,
+  },
   bottomNav: {
     width: windowWidth * 0.88,
     flexDirection: 'row',
@@ -175,9 +190,11 @@ const styles = StyleSheet.create({
 
   bottomLinkWrapper: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'center',
     alignItems: 'center',
     gap: 15,
+    paddingHorizontal: wp(21),
     marginBottom: hp(20),
   },
   bottomLinkText: {

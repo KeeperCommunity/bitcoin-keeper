@@ -1,7 +1,7 @@
 import React from 'react';
 import { Box, useColorMode } from '@gluestack-ui/themed-native-base';
 import Text from 'src/components/KeeperText';
-import { StyleSheet , TouchableOpacity} from 'react-native';
+import { StyleSheet, TouchableOpacity } from 'react-native';
 import { windowWidth, wp } from 'src/constants/responsive';
 
 interface PlebContainerProps {
@@ -33,17 +33,17 @@ const PlebContainer: React.FC<PlebContainerProps> = ({
       {showDot && <Box style={styles.alertContainer} backgroundColor={`${colorMode}.alertRed`} />}
       <TouchableOpacity onPress={onPress} testID={`btn_pleb_${title}`}>
         <Box backgroundColor={backgroundColor} style={styles.Container}>
-          <Box>
-            <Text color={titleColor} fontSize={14} semiBold style={styles.title}>
+          <Box style={styles.copy}>
+            <Text allowFontScaling color={titleColor} fontSize={14} semiBold style={styles.title}>
               {title}{' '}
               {subtitle && (
-                <Text color={subtitleColor} fontSize={12} medium>
+                <Text allowFontScaling color={subtitleColor} fontSize={12} medium>
                   ({subtitle})
                 </Text>
               )}
             </Text>
             {description && (
-              <Text fontSize={12} color={subtitleColor} style={{ maxWidth: '99%' }}>
+              <Text allowFontScaling fontSize={12} color={subtitleColor}>
                 {description}
               </Text>
             )}
@@ -61,14 +61,18 @@ export default PlebContainer;
 const styles = StyleSheet.create({
   Container: {
     width: windowWidth * 0.89,
-    height: wp(84),
+    minHeight: wp(84),
     marginBottom: wp(18),
     borderRadius: 15,
     padding: 21,
     flexDirection: 'row',
+    gap: wp(10),
     justifyContent: 'space-between',
     alignItems: 'center',
     alignSelf: 'center',
+  },
+  copy: {
+    flex: 1,
   },
   title: {
     marginBottom: 2,

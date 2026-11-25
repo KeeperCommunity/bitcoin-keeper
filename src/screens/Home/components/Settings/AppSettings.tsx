@@ -1,4 +1,4 @@
-import { Box, useColorMode } from '@gluestack-ui/themed-native-base';
+import { Box, ScrollView, useColorMode } from '@gluestack-ui/themed-native-base';
 import React, { useContext, useState } from 'react';
 import { Alert, Pressable, StyleSheet } from 'react-native';
 import ScreenWrapper from 'src/components/ScreenWrapper';
@@ -32,13 +32,17 @@ const SettingsApp = () => {
   const [selectedNetwork, setSelectedNetwork] = useState(bitcoinNetworkType);
   const [loading, setLoading] = useState(false);
 
-  let appSetting = [
-    ...useSettingKeeper().appSetting,
+  const { networkSettings } = useSettingKeeper();
+  const networkOptions = [
+    ...networkSettings,
     {
       title: settings.networkModeTitle,
       description: settings.networkModeSubTitle,
       icon: <ThemedSvg name={'NetworkIcon'} />,
-      onPress: () => setNetworkModeModal(true),
+      onPress: () => {
+        setSelectedNetwork(bitcoinNetworkType);
+        setNetworkModeModal(true);
+      },
       isDiamond: false,
     },
   ];
@@ -71,7 +75,6 @@ const SettingsApp = () => {
         onPress: () => {
           setLoading(true);
           setNetworkModeModal(false);
-          setSelectedNetwork(selectedNetwork);
           dispatch(
             changeBitcoinNetwork(selectedNetwork, (success) => {
               setLoading(false);
@@ -89,15 +92,18 @@ const SettingsApp = () => {
     <ScreenWrapper backgroundcolor={`${colorMode}.primaryBackground`}>
       <Box style={styles.container} backgroundColor={`${colorMode}.primaryBackground`}>
         <Box style={styles.header}>
-          <WalletHeader title={settings.appSetting} />
+          <WalletHeader title={settings.connectivityTitle} />
         </Box>
 
-        <SettingCard
-          subtitleColor={`${colorMode}.balanceText`}
-          backgroundColor={`${colorMode}.textInputBackground`}
-          borderColor={`${colorMode}.separator`}
-          items={appSetting}
-        />
+        <ScrollView>
+          <SettingCard
+            subtitleColor={`${colorMode}.balanceText`}
+            backgroundColor={`${colorMode}.textInputBackground`}
+            borderColor={`${colorMode}.separator`}
+            items={networkOptions}
+            allowFontScaling
+          />
+        </ScrollView>
 
         <KeeperModal
           visible={networkModeModal}
@@ -163,7 +169,12 @@ const styles = StyleSheet.create({
 });
 
 const OptionItem = ({ option, colorMode, active }) => (
-  <Pressable onPress={option.onPress}>
+  <Pressable
+    accessibilityRole="radio"
+    accessibilityState={{ checked: active }}
+    testID={`network_option_${option.id.toLowerCase()}`}
+    onPress={option.onPress}
+  >
     <Box
       style={styles.optionCTR}
       backgroundColor={`${colorMode}.boxSecondaryBackground`}
@@ -174,7 +185,7 @@ const OptionItem = ({ option, colorMode, active }) => (
       ) : (
         <CheckBoxInactive width={wp(18)} height={wp(18)} />
       )}
-      <Text fontSize={14} medium>
+      <Text allowFontScaling fontSize={14} medium>
         {option.label}
       </Text>
     </Box>
