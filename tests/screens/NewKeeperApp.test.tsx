@@ -1,3 +1,4 @@
+import { NativeModules } from 'react-native';
 import React from 'react';
 import renderer, { act } from 'react-test-renderer';
 import { configureStore } from '@reduxjs/toolkit';
@@ -379,3 +380,35 @@ test.each(['before', 'after'])(
     expect(navigation.replace).not.toHaveBeenCalled();
   }
 );
+
+jest.mock('src/services/assistedMultisig/offlineAccountRecovery', () => ({
+  canStartOfflineTrialRecovery: jest.fn(),
+}));
+jest.mock('../../src/screens/NewKeeperAppScreen/OfflineAssistedRecovery', () => ({
+  __esModule: true,
+  default: 'OfflineAssistedRecoveryForm',
+}));
+
+test('opens the dedicated fresh-install owner recovery from normal onboarding without starting account registration', async () => {
+  const allowed =
+    require('src/services/assistedMultisig/offlineAccountRecovery').canStartOfflineTrialRecovery;
+  const prev = NativeModules.KeeperAssistedTestnetMobileKey;
+  NativeModules.KeeperAssistedTestnetMobileKey = {};
+  allowed.mockReturnValue(true);
+  try {
+    await mount();
+    const button = screen.root.findByProps({ title: 'Recover an Assisted trial wallet offline' });
+    await act(async () => {
+      button.props.onPress();
+    });
+    const form = screen.root.findByType('OfflineAssistedRecoveryForm');
+    expect(form).toBeTruthy();
+    expect(actions.some((a) => a.type === 'SETUP_KEEPER_APP')).toBe(false);
+    await act(async () => {
+      form.props.onReady();
+    });
+    expect(navigation.replace).toHaveBeenCalledWith('App', { screen: 'Home' });
+  } finally {
+    NativeModules.KeeperAssistedTestnetMobileKey = prev;
+  }
+});

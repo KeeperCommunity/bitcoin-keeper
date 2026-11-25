@@ -482,6 +482,17 @@ export function createAssistedTestnetMobileKey(authority: AssistedMobileKeyAutho
       });
     },
 
+    /** Authenticate the existing owner file before creating local state on an empty installation. */
+    async verifyRecovery(expected: BackupExpectation, transport: BackupTransport) {
+      return withBackup('restore', expected, transport, async (session, bound, backup, read) => {
+        const encrypted = await read();
+        if (!encrypted) throw new Error('Mobile Key backup is unavailable');
+        await verifyPreviewMobileKeyBackupFixture(encrypted, backup, backupCrypto(session.store));
+        session.check();
+        return bound.mobile.masterFingerprint;
+      });
+    },
+
     async restore(expected: BackupExpectation, transport: BackupTransport) {
       return withBackup('restore', expected, transport, async (session, bound, backup, read) => {
         const encrypted = await read();

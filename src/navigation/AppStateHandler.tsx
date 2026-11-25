@@ -5,7 +5,7 @@ import { useDispatch } from 'react-redux';
 import { setHasDeepLink } from 'src/store/reducers/login';
 import { autoSyncWallets } from 'src/store/sagaActions/wallets';
 
-const PASSCODE_TIMEOUT = 5 * 60 * 1000;
+import { PASSCODE_TIMEOUT } from './appLockTimeout';
 
 const AppStateHandler = () => {
   const navigation = useNavigation();

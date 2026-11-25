@@ -1,4 +1,7 @@
-import { AppState, NativeModules } from 'react-native';
+import { NativeModules } from 'react-native';
+import { beginTrialAppObservation, currentTrialLocalSession, endTrialLocalSession, observeTrialLocalSession } from './trialLocalSession';
+import dbManager from 'src/storage/realm/dbManager';
+import { RealmSchema } from 'src/storage/realm/enum';
 import { assistedBuildKind } from './trialBuild';
 import BlobUtil from 'react-native-blob-util';
 import RNFS from 'react-native-fs';
@@ -39,8 +42,12 @@ export function createTrialDeviceAuthority() {
   let active = true;
   function identity() {
     const state = store.getState();
-    return isIsolatedTrialBuild() &&
-      state.login.isAuthenticated &&
+    const session = currentTrialLocalSession();
+    if (!session) return '';
+    let opened: { id?: string } | null;
+    try { opened = dbManager.getObjectByIndex(RealmSchema.KeeperApp) as unknown as { id?: string }; }
+    catch { return ''; }
+    return isIsolatedTrialBuild() && opened?.id === state.storage.appId &&
       state.settings.bitcoinNetworkType === NetworkType.TESTNET &&
       state.storage.appId
       ? state.storage.appId
@@ -54,6 +61,7 @@ export function createTrialDeviceAuthority() {
   }
   function refresh() {
     if (!active) return;
+    observeTrialLocalSession();
     const accountId = identity();
     const generation = ElectrumClient.getConnectionGeneration();
     let connected = false;
@@ -223,7 +231,7 @@ export function createTrialDeviceAuthority() {
       active = true;
       seen = null;
       const unsubscribe = store.subscribe(refresh);
-      const listener = AppState.addEventListener('change', refresh);
+      const listener = beginTrialAppObservation(refresh);
       refresh();
       return () => {
         active = false;
@@ -232,6 +240,7 @@ export function createTrialDeviceAuthority() {
         clearTimeout(timer);
         unsubscribe();
         listener.remove();
+        endTrialLocalSession();
         invalidate();
       };
     },

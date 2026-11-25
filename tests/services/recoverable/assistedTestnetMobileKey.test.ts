@@ -27,6 +27,25 @@ import type {
 import { deriveRecoverableTestnetScriptVector } from 'src/services/wallets/recoverable/testnetScriptVector';
 import { verifyAssistedTestnetPsbt } from 'src/services/wallets/recoverable/verifyAssistedTestnetPsbt';
 
+import * as bip39 from 'bip39';
+import { store } from 'src/store/store';
+import dbManager from 'src/storage/realm/dbManager';
+import ElectrumClient from 'src/services/electrum/client';
+import { currentTrialLocalSession } from 'src/services/assistedMultisig/trialLocalSession';
+import { assistedBuildKind } from 'src/services/assistedMultisig/trialBuild';
+import { currentBackupAccountSession } from 'src/services/backup/transport';
+import { originalKeeperAccountId, openOfflineTrialAccountProof, withOfflineTrialAccountProof } from 'src/services/assistedMultisig/offlineAccountRecovery';
+jest.mock('src/store/store', () => ({ store: { getState: jest.fn() } }));
+jest.mock('src/storage/realm/dbManager', () => ({ getObjectByIndex: jest.fn() }));
+jest.mock('src/services/assistedMultisig/trialLocalSession', () => ({ currentTrialLocalSession: jest.fn() }));
+jest.mock('src/services/assistedMultisig/trialBuild', () => ({ assistedBuildKind: jest.fn() }));
+jest.mock('src/services/backup/transport', () => ({ currentBackupAccountSession: jest.fn() }));
+jest.mock('src/services/electrum/client', () => ({
+  getConnectionGeneration: jest.fn(), assertConnectionGeneration: jest.fn(), readTestnetGenesisHeader: jest.fn()
+}));
+jest.mock('src/services/backend/Relay', () => { throw new Error('Relay unavailable'); });
+jest.mock('src/services/backend/SigningServer', () => { throw new Error('SigningServer unavailable'); });
+
 const network = bitcoin.networks.testnet;
 const { SIGHASH_ALL } = bitcoin.Transaction;
 const path = "m/48'/1'/0'/2'";
@@ -698,3 +717,203 @@ test.each([false, true])(
     expect(fresh.native.generations).toBe(0);
   }
 );
+
+describe('fresh Assisted account proof with Relay and SigningServer unavailable', () => {
+  async function kit() {
+    require('src/services/assistedMultisig/deviceDocuments').randomName = () => 'disposable-offline-session';
+    const mnemonic = bip39.generateMnemonic();
+    const accountId = originalKeeperAccountId(mnemonic);
+    const old = trialDevice({ accountId });
+    const mobile = await old.service.prepare();
+    const h = newTestnetRoot(),
+      s = newTestnetRoot();
+    privateRoots.push(h, s);
+    const policy = policyFor(mobile, h, s);
+    const descriptor = deriveRecoverableTestnetScriptVector(policy, false, 0).descriptor;
+    old.session.reviewedDescriptor = descriptor;
+    const scope = {
+      accountId,
+      nativeAppId: old.session.nativeAppId,
+      genesisHash: TESTNET4_GENESIS_HASH,
+      serviceOrigin: 'http://127.0.0.1:8989',
+    };
+    const secret = randomBytes(32);
+    recoverySecrets.push(secret);
+    const credential = secret.toString('hex');
+    const credentialId = recoveryCredentialId(credential, scope);
+    const transport = backupTransport();
+    await old.service.backup(
+      { policy, descriptor, credentialId, recoverySecret: secret },
+      transport
+    );
+    const [backupId] = transport.writeIfAbsent.mock.calls[0];
+    const backup = JSON.stringify({
+      format: 'keeper-assisted-testnet-recovery-v1',
+      accountId,
+      descriptor,
+      policy,
+      backupId,
+      credentialId,
+      issuanceScope: scope,
+      encrypted: transport.savedEnvelope(),
+    });
+    const approval = JSON.stringify({
+      version: 1,
+      reviewApproved: true,
+      disposable: true,
+      bundleId: scope.nativeAppId,
+      genesisHash: scope.genesisHash,
+      accountId,
+      expiresAt: Date.now() + 3600000,
+      serviceOrigin: scope.serviceOrigin,
+      serviceIdSha256: 'aa'.repeat(32),
+    });
+    const fresh = trialDevice({
+      accountId,
+      reviewedDescriptor: descriptor,
+      sessionId: 'new-installation',
+    });
+    NativeModules.KeeperAssistedTestnetMobileKey.provisionSha256 = createHash('sha256')
+      .update(approval)
+      .digest('hex');
+    (assistedBuildKind as jest.Mock).mockReturnValue('isolated');
+    (currentTrialLocalSession as jest.Mock).mockReturnValue({});
+    (currentBackupAccountSession as jest.Mock).mockReturnValue(10);
+    (store.getState as jest.Mock).mockReturnValue({
+      storage: { appId: '', appCreated: false },
+      account: { allAccounts: [] },
+      settings: { bitcoinNetworkType: NetworkType.TESTNET },
+    });
+    (dbManager.getObjectByIndex as jest.Mock).mockReturnValue(undefined);
+    (ElectrumClient.getConnectionGeneration as jest.Mock).mockReturnValue(7);
+    (ElectrumClient.readTestnetGenesisHeader as jest.Mock).mockResolvedValue(
+      '01000000' +
+        '00'.repeat(32) +
+        '4e7b2b9128fe0291db0693af2ae418b767e657cd407e80cb1434221eaea7a07a046f3566ffff001dbb0c7817'
+    );
+    return {
+      accountId,
+      fresh,
+      input: { mnemonic, descriptor, credential, approval, backup },
+      mobile,
+      policy,
+      transport,
+      secret,
+      credentialId,
+    };
+  }
+  it('authenticates both actual owner materials, issues a one-use scoped proof, and restores the same Mobile Key on a separate store after bootstrap', async () => {
+    const f = await kit();
+    let oldProof;
+    const { freshInstallFixture } = require('../../recovery/freshInstallHarness.cjs');
+    const networkCalls: string[] = [];
+    const account = freshInstallFixture({
+      trialKind: 'isolated',
+      originalAppId: f.accountId,
+      onRelay: () => networkCalls.push('ordinary'),
+      onRegistration: () => networkCalls.push('signup'),
+    });
+    account.state.account.allAccounts = [];
+    account.state.storage.appCreated = false;
+    account.scope.bip39.mnemonicToSeedSync = bip39.mnemonicToSeedSync;
+    account.scope.bip39.generateMnemonic = () => {
+      throw new Error('Original Keeper identity is required');
+    };
+    account.scope.require = (name) => {
+      if (name === 'src/services/assistedMultisig/offlineAccountRecovery')
+        return { openOfflineTrialAccountProof };
+      throw new Error('External service unavailable');
+    };
+    (store.getState as jest.Mock).mockImplementation(() => account.state);
+    (currentBackupAccountSession as jest.Mock).mockImplementation(() =>
+      account.state.storage.appId ? 11 : 10
+    );
+    (dbManager.getObjectByIndex as jest.Mock).mockImplementation((type) =>
+      account.scope.dbManager.getObjectByIndex(type)
+    );
+    const persist = jest.fn(async (proof, confirmedAccountId) => {
+      oldProof = proof;
+      expect(confirmedAccountId).toBe(f.accountId);
+      expect(f.fresh.native.bridge.restoreSeedBase64).not.toHaveBeenCalled();
+      expect(f.fresh.native.identities()).toEqual([]);
+      expect(JSON.stringify(proof)).not.toContain(f.input.mnemonic);
+      await account.setup(proof);
+      expect(() => openOfflineTrialAccountProof(proof)).toThrow();
+      expect(account.state.storage.appId).toBe(f.accountId);
+      expect(account.state.storage.appCreated).toBe(true);
+      expect(account.collections.Wallet).toHaveLength(1);
+      expect(account.collections.Signer).toHaveLength(1);
+      expect(networkCalls).toEqual([]);
+      expect(account.calls).toHaveLength(0);
+    });
+    await withOfflineTrialAccountProof(f.input, () => true, persist);
+    expect(persist).toHaveBeenCalledTimes(1);
+    expect(() => openOfflineTrialAccountProof(oldProof)).toThrow();
+    const restored = await f.fresh.service.restore(
+      {
+        policy: f.policy,
+        descriptor: f.input.descriptor,
+        credentialId: f.credentialId,
+        recoverySecret: f.secret,
+      },
+      f.transport
+    );
+    expect(restored.xpub).toBe(f.mobile.xpub);
+    expect(restored.masterFingerprint).toBe(f.mobile.masterFingerprint);
+  });
+  it.each([
+    'account',
+    'credential',
+    'descriptor',
+    'ciphertext',
+    'forged-credential',
+    'scope',
+    'approval',
+    'mainnet',
+    'realm',
+    'lease',
+    'genesis',
+    'ordinary',
+  ])('cannot write any fresh account or native key after %s changes', async (bad) => {
+    const f = await kit();
+    const input = { ...f.input };
+    if (bad === 'account') input.mnemonic = bip39.generateMnemonic();
+    if (bad === 'credential') input.credential = '11'.repeat(32);
+    if (bad === 'descriptor') input.descriptor += 'x';
+    if (bad === 'approval') input.approval += ' ';
+    if (bad === 'forged-credential') {
+      const doc = JSON.parse(input.backup);
+      input.credential = '44'.repeat(32);
+      doc.credentialId = recoveryCredentialId(input.credential, doc.issuanceScope);
+      input.backup = JSON.stringify(doc);
+    }
+    if (bad === 'ciphertext' || bad === 'scope') {
+      const doc = JSON.parse(input.backup);
+      if (bad === 'scope') doc.issuanceScope.serviceOrigin = 'http://127.0.0.1:9999';
+      else doc.encrypted = doc.encrypted.replace(/.$/, '');
+      input.backup = JSON.stringify(doc);
+    }
+    if (bad === 'mainnet')
+      (store.getState as jest.Mock).mockReturnValue({
+        storage: { appId: '' },
+        account: { allAccounts: [] },
+        settings: { bitcoinNetworkType: NetworkType.MAINNET },
+      });
+    if (bad === 'realm')
+      (dbManager.getObjectByIndex as jest.Mock).mockReturnValue({ id: 'different-account' });
+    if (bad === 'genesis')
+      (ElectrumClient.readTestnetGenesisHeader as jest.Mock).mockResolvedValue('00'.repeat(80));
+    if (bad === 'ordinary') (assistedBuildKind as jest.Mock).mockReturnValue('ordinary');
+    let active = true;
+    if (bad === 'lease')
+      (ElectrumClient.readTestnetGenesisHeader as jest.Mock).mockImplementationOnce(async () => {
+        active = false;
+        return '00'.repeat(80);
+      });
+    const persist = jest.fn();
+    await expect(withOfflineTrialAccountProof(input, () => active, persist)).rejects.toThrow();
+    expect(persist).not.toHaveBeenCalled();
+    expect(f.fresh.native.bridge.restoreSeedBase64).not.toHaveBeenCalled();
+    expect(f.fresh.native.identities()).toEqual([]);
+  });
+});

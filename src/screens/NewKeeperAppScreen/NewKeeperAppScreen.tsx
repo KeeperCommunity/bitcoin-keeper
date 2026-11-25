@@ -1,6 +1,6 @@
 /* eslint-disable react/jsx-no-bind */
 /* eslint-disable react/no-unstable-nested-components */
-import { ActivityIndicator, StyleSheet, BackHandler , TouchableOpacity} from 'react-native';
+import { ActivityIndicator, StyleSheet, BackHandler , TouchableOpacity, Button, NativeModules} from 'react-native';
 import Text from 'src/components/KeeperText';
 import React, { useContext, useEffect, useRef, useState } from 'react';
 import { hp, windowWidth, wp } from 'src/constants/responsive';
@@ -110,6 +110,11 @@ function NewKeeperApp({ navigation }: { navigation }) {
   const { appCreated } = useAppSelector((state) => state.storage);
   const { showToast } = useToastMessage();
   const [keeperInitiating, setInitiating] = useState(false);
+  const offlineMode = useRef(false);
+  const [offlineRecovery, setOfflineRecovery] = useState(false);
+  const trialOffline = NativeModules.KeeperAssistedTestnetMobileKey
+    ? require('src/services/assistedMultisig/offlineAccountRecovery')
+    : null;
   const [modalVisible, setModalVisible] = useState(false);
   const [introModalVisible, setIntroModalVisible] = useState(false);
   const appCreationError = useAppSelector((state) => state.login.appCreationError);
@@ -126,7 +131,7 @@ function NewKeeperApp({ navigation }: { navigation }) {
     const accountSession = currentBackupAccountSession();
     if (appCreated) {
       setInitiating(false);
-      updateFCM(() => active && accountSession === currentBackupAccountSession());
+      if (!offlineMode.current) updateFCM(() => active && accountSession === currentBackupAccountSession());
     }
     if (appCreationError) {
       setModalVisible(false);
@@ -234,6 +239,15 @@ function NewKeeperApp({ navigation }: { navigation }) {
     );
   }
 
+  if (offlineRecovery && trialOffline) {
+    const OfflineAssistedRecovery = require('./OfflineAssistedRecovery').default;
+    return <OfflineAssistedRecovery
+      isFocused={() => navigationActive.current && navigation.isFocused()}
+      onClose={() => { offlineMode.current = false; setOfflineRecovery(false); }}
+      onReady={() => navigation.replace('App', { screen: 'Home' })}
+    />;
+  }
+
   return (
     <ScreenWrapper barStyle="dark-content" backgroundcolor={`${colorMode}.primaryBackground`}>
       <Box flexDir={'row'} width="100%">
@@ -286,6 +300,12 @@ function NewKeeperApp({ navigation }: { navigation }) {
               </Text>
             </Box>
           </Pressable>
+          {trialOffline?.canStartOfflineTrialRecovery() && (
+            <Button title="Recover an Assisted trial wallet offline" onPress={() => {
+              offlineMode.current = true;
+              setOfflineRecovery(true);
+            }} />
+          )}
           {!isMultiAccountFlow && (
             <>
               <Pressable

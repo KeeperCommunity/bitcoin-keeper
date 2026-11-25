@@ -78,7 +78,7 @@ const signer = (fingerprint, networkType, type = enums.SignerType.COLDCARD, acco
   archived: false,
 });
 function fixture(options = {}) {
-  const appId = require('crypto').createHash('sha256').update(Buffer.from('ab'.repeat(32), 'hex')).digest('hex');
+  const appId = options.appId || require('crypto').createHash('sha256').update(Buffer.from('ab'.repeat(32), 'hex')).digest('hex');
   const state = {
     storage: { appId },
     bhr: {

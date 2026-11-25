@@ -13,6 +13,7 @@ import dbManager from 'src/storage/realm/dbManager';
 import realm from 'src/storage/realm/realm';
 import Relay from 'src/services/backend/Relay';
 import { selectKeeperRegistration } from 'src/services/assistedMultisig/trialRegistration';
+import type { OfflineTrialAccountProof } from 'src/services/assistedMultisig/offlineAccountRecovery';
 import config from 'src/utils/service-utilities/config';
 import { setupRecoveryKeySigningKey } from 'src/hardware/signerSetup';
 import { DelayedPolicyUpdate, DelayedTransaction } from 'src/models/interfaces/AssistedKeys';
@@ -50,13 +51,17 @@ import type { BackupWriteIntent } from 'src/services/backup/intent';
 export function* setupKeeperAppWorker({ payload, originBackupWriteIntent }: {
   payload: { appName: string; fcmToken: string };
   originBackupWriteIntent?: BackupWriteIntent;
-}) {
+}, offlineProof?: OfflineTrialAccountProof) {
   let isCurrentSetupScope = () => true;
   try {
     const { bitcoinNetworkType, selectedAppId } = yield select((state: RootState) => ({
       bitcoinNetworkType: state.settings.bitcoinNetworkType,
       selectedAppId: state.storage.appId,
     }));
+    // This capability is supplied only to a private runSaga invocation after owner-file verification.
+    // Ordinary Redux account-creation actions carry no recovery phrase or offline capability.
+    const recovery: ReturnType<typeof import('src/services/assistedMultisig/offlineAccountRecovery').openOfflineTrialAccountProof> | undefined =
+      offlineProof && require('src/services/assistedMultisig/offlineAccountRecovery').openOfflineTrialAccountProof(offlineProof);
     const register = selectKeeperRegistration(bitcoinNetworkType, Relay.createNewApp);
     const sourceRealm = realm.getDatabase();
     let expectedAppId = selectedAppId;
@@ -70,6 +75,7 @@ export function* setupKeeperAppWorker({ payload, originBackupWriteIntent }: {
     let expectedRealmAppId = app?.id;
     isCurrentSetupScope = () => {
       try {
+        recovery?.check();
         const state = store.getState();
         const currentApp = dbManager.getObjectByIndex(RealmSchema.KeeperApp) as unknown as KeeperApp;
         return (
@@ -96,7 +102,7 @@ export function* setupKeeperAppWorker({ payload, originBackupWriteIntent }: {
       publicId = app.publicId;
       imageEncryptionKey = app.imageEncryptionKey;
     } else {
-      primaryMnemonic = bip39.generateMnemonic();
+      primaryMnemonic = recovery ? recovery.mnemonic : bip39.generateMnemonic();
       primarySeed = bip39.mnemonicToSeedSync(primaryMnemonic);
       appID = crypto.createHash('sha256').update(primarySeed).digest('hex');
       publicId = WalletUtilities.getFingerprintFromSeed(primarySeed);
@@ -108,10 +114,11 @@ export function* setupKeeperAppWorker({ payload, originBackupWriteIntent }: {
       imageEncryptionKey = generateEncryptionKey(entropy.toString('hex'));
     }
     assertCurrentSetupScope();
-    const response = yield call(register, publicId, appID, fcmToken);
+    if (recovery && recovery.accountId !== appID) throw new Error('Recovered Keeper identity changed');
+    const registered = recovery ? false : (yield call(register, publicId, appID, fcmToken))?.created;
     assertCurrentSetupScope();
 
-    if (response && response.created) {
+    if (recovery || registered) {
       const newAPP: KeeperApp = {
         id: appID,
         publicId,
@@ -212,7 +219,7 @@ export function* setupKeeperAppWorker({ payload, originBackupWriteIntent }: {
       yield call(dispatchForSetup, setAppCreationError(true));
     }
   } catch (error) {
-    console.log({ error });
+    if (!offlineProof) console.log({ error });
     yield call(() => {
       if (isCurrentSetupScope()) store.dispatch(setAppCreationError(true));
     });

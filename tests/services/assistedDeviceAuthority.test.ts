@@ -4,6 +4,12 @@ import DeviceInfo from 'react-native-device-info';
 import BlobUtil from 'react-native-blob-util';
 import RNFS from 'react-native-fs';
 import { store } from 'src/store/store';
+import realm from 'src/storage/realm/realm';
+import dbManager from 'src/storage/realm/dbManager';
+import { observeTrialAppState } from 'src/services/assistedMultisig/trialLocalSession';
+import { PASSCODE_TIMEOUT } from 'src/navigation/appLockTimeout';
+jest.mock('src/storage/realm/realm', () => ({ getDatabase: jest.fn() }));
+jest.mock('src/storage/realm/dbManager', () => ({ getObjectByIndex: jest.fn() }));
 import ElectrumClient from 'src/services/electrum/client';
 import { NetworkType } from 'src/services/wallets/enums';
 import { createTrialDeviceAuthority } from 'src/services/assistedMultisig/deviceAuthority';
@@ -36,9 +42,10 @@ const header =
   '00'.repeat(32) +
   '4e7b2b9128fe0291db0693af2ae418b767e657cd407e80cb1434221eaea7a07a046f3566ffff001dbb0c7817';
 const state = {
-  login: { isAuthenticated: true },
+  login: { isAuthenticated: true, hasCreds: false, key: 'disposable-unlock' },
   settings: { bitcoinNetworkType: NetworkType.TESTNET },
   storage: { appId: 'trial-1' },
+  account: { allAccounts: [{appId: 'trial-1', realmId: 'fixture.realm'}], tempDetails: null },
 };
 let change: () => void;
 let text: string;
@@ -48,6 +55,8 @@ beforeEach(() => {
   (DeviceInfo.getBundleId as jest.Mock).mockReturnValue(trialBundleId);
   Config.KEEPER_ASSISTED_TESTNET = 'true';
   (store.getState as jest.Mock).mockReturnValue(state);
+  (realm.getDatabase as jest.Mock).mockReturnValue({ isClosed: false, path: '/local/fixture.realm' });
+  (dbManager.getObjectByIndex as jest.Mock).mockReturnValue({ id: state.storage.appId });
   (store.subscribe as jest.Mock).mockImplementation((cb) => {
     change = cb;
     return () => {};
@@ -161,5 +170,78 @@ it('admits an imported public review record and release-mode JavaScript only in 
   } finally {
     stop();
     runtime.__DEV__ = previous;
+  }
+});
+
+it('retains real PIN success after Login consumes it and terminates it on the normal lock timeout', async () => {
+  const device = createTrialDeviceAuthority();
+  const stop = device.start();
+  try {
+    await settle();
+    (store.getState as jest.Mock).mockReturnValue({
+      ...state,
+      login: { ...state.login, isAuthenticated: false },
+    });
+    change();
+    expect(device.canProvision()).toBe(true);
+    observeTrialAppState('background');
+    const now = Date.now();
+    const time = jest.spyOn(Date, 'now').mockReturnValue(now + PASSCODE_TIMEOUT + 10);
+    try {
+      observeTrialAppState('active');
+      change();
+      expect(device.canProvision()).toBe(false);
+      expect(device.getRecoveryContext()).toBeNull();
+    } finally {
+      time.mockRestore();
+    }
+  } finally {
+    stop();
+  }
+});
+
+it('requires the same open Realm and matching persisted Keeper account after authentication', async () => {
+  const device = createTrialDeviceAuthority();
+  const stop = device.start();
+  try {
+    await settle();
+    expect(device.canProvision()).toBe(true);
+    (dbManager.getObjectByIndex as jest.Mock).mockReturnValue({ id: 'other' });
+    expect(device.getRecoveryContext()).toBeNull();
+    (dbManager.getObjectByIndex as jest.Mock).mockReturnValue({ id: state.storage.appId });
+    (realm.getDatabase as jest.Mock).mockReturnValue({
+      isClosed: false,
+      path: '/local/fixture.realm',
+    });
+    change();
+    expect(device.canProvision()).toBe(false);
+  } finally {
+    stop();
+  }
+});
+
+it('observes the normal first-PIN success and never reconstructs an unlock from sticky PIN state on remount', async () => {
+  (store.getState as jest.Mock).mockReturnValue({
+    ...state,
+    login: { isAuthenticated: false, hasCreds: false, key: null },
+  });
+  const device = createTrialDeviceAuthority();
+  const stop = device.start();
+  try {
+    expect(device.canProvision()).toBe(false);
+    (store.getState as jest.Mock).mockReturnValue({
+      ...state,
+      login: { isAuthenticated: false, hasCreds: true, key: 'disposable-new-pin' },
+    });
+    change();
+    expect(device.canProvision()).toBe(true);
+  } finally {
+    stop();
+  }
+  const stopAgain = device.start();
+  try {
+    expect(device.canProvision()).toBe(false);
+  } finally {
+    stopAgain();
   }
 });
