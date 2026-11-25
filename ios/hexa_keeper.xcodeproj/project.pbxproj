@@ -64,9 +64,9 @@
 
 /* Begin PBXFileReference section */
 		B19E32000000000000000006 /* Pods-hexa_keeper_dev.assistedtestnetrelease.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-hexa_keeper_dev.assistedtestnetrelease.xcconfig"; path = "Target Support Files/Pods-hexa_keeper_dev/Pods-hexa_keeper_dev.assistedtestnetrelease.xcconfig"; sourceTree = "<group>"; };
-		B19E32000000000000000001 /* KeeperAssistedTestnetMobileKey.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KeeperAssistedTestnetMobileKey.m; sourceTree = "<group>"; };
-		B19E32000000000000000002 /* KeeperAssistedTestnetMobileKeyStore.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KeeperAssistedTestnetMobileKeyStore.m; sourceTree = "<group>"; };
-		B19E32000000000000000003 /* KeeperAssistedTestnetMobileKeyStore.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KeeperAssistedTestnetMobileKeyStore.h; sourceTree = "<group>"; };
+		B19E32000000000000000001 /* KeeperAssistedTestnetMobileKey.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = hexa_keeper/KeeperAssistedTestnetMobileKey.m; sourceTree = "<group>"; };
+		B19E32000000000000000002 /* KeeperAssistedTestnetMobileKeyStore.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = hexa_keeper/KeeperAssistedTestnetMobileKeyStore.m; sourceTree = "<group>"; };
+		B19E32000000000000000003 /* KeeperAssistedTestnetMobileKeyStore.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = hexa_keeper/KeeperAssistedTestnetMobileKeyStore.h; sourceTree = "<group>"; };
 		00E356EE1AD99517003FC87E /* hexa_keeperTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = hexa_keeperTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		00E356F11AD99517003FC87E /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		00E356F21AD99517003FC87E /* hexa_keeperTests.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = hexa_keeperTests.m; sourceTree = "<group>"; };
