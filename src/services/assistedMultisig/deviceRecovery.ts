@@ -4,17 +4,23 @@ import { createAssistedTestnetMobileKey } from 'src/services/wallets/recoverable
 import { deriveRecoverableTestnetScriptVector } from 'src/services/wallets/recoverable/testnetScriptVector';
 import { selectTrialDocument } from './deviceDocuments';
 import { recoveryCredentialId } from './deviceProvision';
-import { recheckTrialEligibility, type TrialContext } from './trialEligibility';
+import {
+  captureTrialContext,
+  recheckTrialEligibility,
+  type TrialContext,
+} from './trialEligibility';
+import { type AssistedWalletAccess } from './walletOperations';
 
 /** Restores the independently reviewed Mobile Key from the selected encrypted file.
  * This path never constructs a service client or accepts a new server/hardware signer. */
-export async function restoreDeviceBackup(
+export async function restoreDeviceWallet(
   getCurrent: () => TrialContext | null,
   expectedDescriptor: string,
   credentialHex: string
-) {
-  const captured = getCurrent();
-  if (!captured) throw new Error('This trial account is unavailable');
+): Promise<Readonly<{ fingerprint: string; wallet: AssistedWalletAccess | null }>> {
+  const currentContext = getCurrent();
+  if (!currentContext) throw new Error('This trial account is unavailable');
+  const captured = captureTrialContext(currentContext);
   function current() {
     const fresh = getCurrent();
     return !!captured && !!fresh && recheckTrialEligibility(captured, fresh).eligible;
@@ -78,8 +84,32 @@ export async function restoreDeviceBackup(
       signer.masterFingerprint !== doc.policy.mobile.masterFingerprint
     )
       throw new Error('Restored Mobile Key differs');
-    return signer.masterFingerprint;
+    const scope = doc.issuanceScope;
+    const matchesScope =
+      scope &&
+      scope.accountId === captured.account.id &&
+      scope.nativeAppId === captured.nativeAppId &&
+      scope.genesisHash === captured.chain.genesisHash &&
+      scope.serviceOrigin === captured.serviceOrigin;
+    const wallet: AssistedWalletAccess | null = matchesScope
+      ? Object.freeze({
+          mode: 'recovery',
+          context: captured,
+          isCurrent: current,
+          policy: doc.policy,
+          descriptor: expectedDescriptor,
+        })
+      : null;
+    return Object.freeze({ fingerprint: signer.masterFingerprint, wallet });
   } finally {
     secret.fill(0);
   }
+}
+
+export async function restoreDeviceBackup(
+  getCurrent: () => TrialContext | null,
+  expectedDescriptor: string,
+  credentialHex: string
+) {
+  return (await restoreDeviceWallet(getCurrent, expectedDescriptor, credentialHex)).fingerprint;
 }

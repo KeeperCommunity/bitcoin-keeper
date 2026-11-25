@@ -7,14 +7,16 @@ import { LocalizationContext } from 'src/context/Localization/LocContext';
 import en from 'src/context/Localization/language/en.json';
 import AssistedDeviceProvider from 'src/screens/AddWalletScreen/AssistedTestnetSetup';
 import { createTrialDeviceAuthority } from 'src/services/assistedMultisig/deviceAuthority';
+import { createDeviceSetup } from 'src/services/assistedMultisig/deviceSetup';
+import { restoreDeviceWallet } from 'src/services/assistedMultisig/deviceRecovery';
 jest.mock('src/services/assistedMultisig/deviceAuthority', () => ({
   createTrialDeviceAuthority: jest.fn(),
 }));
 jest.mock('src/services/assistedMultisig/deviceSetup', () => ({
-  createDeviceSetup: () => ({ reopenLocalPending: () => null }),
+  createDeviceSetup: jest.fn(() => ({ reopenLocalPending: () => null })),
 }));
 jest.mock('src/services/assistedMultisig/deviceRecovery', () => ({
-  restoreDeviceBackup: jest.fn(),
+  restoreDeviceWallet: jest.fn(),
 }));
 jest.mock('src/services/assistedMultisig/deviceDocuments', () => ({
   selectTrialDocument: jest.fn(),
@@ -324,3 +326,71 @@ it('mounts the concrete Assisted setup through the normal chooser with release-m
     flags.__DEV__ = initial;
   }
 });
+
+function approvedDevice() {
+  const context = authorizedContext({
+    nativeAppId: 'io.hexawallet.keeper.assistedtestnet',
+    approvedTrialAppId: 'io.hexawallet.keeper.assistedtestnet',
+  });
+  (createTrialDeviceAuthority as jest.Mock).mockReturnValue({
+    getTrialContext: () => context,
+    getRecoveryContext: () => context,
+    subscribe: () => () => {},
+    start: () => () => {},
+    canProvision: () => true,
+    requestAuthority: {},
+  });
+  return context;
+}
+
+it('mounts wallet operations from the verified enrollment action in the normal chooser', async () => {
+  const context = approvedDevice();
+  const openEnrolledWallet = jest.fn(async () => ({
+    mode: 'enrolled',
+    context,
+    isCurrent: () => true,
+  }));
+  (createDeviceSetup as jest.Mock).mockReturnValueOnce({
+    reopenLocalPending: () => ({ descriptor: 'verified fixture descriptor', enrolled: true }),
+    openEnrolledWallet,
+  });
+  const view = renderChooser({ useDeviceProvider: true });
+  fireEvent.press(view.getByTestId(option));
+  await act(async () => {
+    fireEvent.press(view.getByText('Open Testnet4 wallet'));
+  });
+  expect(openEnrolledWallet).toHaveBeenCalledTimes(1);
+  expect(view.getByText('Sync Testnet4 wallet')).toBeTruthy();
+  expect(view.queryByLabelText('Testnet4 receive address')).toBeNull();
+});
+
+it.each(['dismiss', 'unmount'])(
+  'revokes the recovery form lease on %s while a file is pending',
+  async (end) => {
+    const context = approvedDevice();
+    let complete!: (result: { fingerprint: string; wallet: null }) => void;
+    const pending = new Promise<{ fingerprint: string; wallet: null }>((resolve) => {
+      complete = resolve;
+    });
+    const restore = restoreDeviceWallet as jest.Mock;
+    restore.mockReset();
+    restore.mockReturnValueOnce(pending);
+    const view = renderChooser({ useDeviceProvider: true });
+    fireEvent.press(view.getByText('Restore an Assisted Mobile Key'));
+    fireEvent.changeText(
+      view.getByLabelText('Independently held wallet descriptor'),
+      'fixture descriptor'
+    );
+    fireEvent.changeText(view.getByLabelText('Recovery credential'), 'fixture credential');
+    fireEvent.press(view.getByText('Restore Mobile Key from file'));
+    const [getCurrent] = restore.mock.calls[0];
+    expect(getCurrent()).toBe(context);
+    if (end === 'dismiss') fireEvent.press(view.getByText('Cancel recovery'));
+    else view.unmount();
+    expect(getCurrent()).toBeNull();
+    await act(async () => {
+      complete({ fingerprint: 'AABBCCDD', wallet: null });
+    });
+    if (end === 'dismiss') expect(view.queryByText(/Mobile Key restored and verified/)).toBeNull();
+  }
+);

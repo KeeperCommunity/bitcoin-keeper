@@ -371,6 +371,35 @@ export default class ElectrumClient {
     return header;
   }
 
+  /** A missing/error history must never be interpreted as an unused trial address. */
+  public static async readAssistedTestnetScripts(generation: number, hashes: string[]) {
+    ElectrumClient.assertConnectionGeneration(generation, NetworkType.TESTNET);
+    const client = ELECTRUM_CLIENT.electrumClient;
+    const [historyBatch, unspentBatch] = await Promise.all([
+      client.blockchainScripthash_getHistoryBatch(hashes),
+      client.blockchainScripthash_listunspentBatch(hashes),
+    ]);
+    ElectrumClient.assertConnectionGeneration(generation, NetworkType.TESTNET);
+
+    function readBatch(batch: unknown) {
+      if (!Array.isArray(batch) || batch.length !== hashes.length) {
+        throw new Error('Incomplete Assisted testnet script response');
+      }
+      const values = new Map<string, unknown[]>();
+      for (const item of batch) {
+        if (!item || !hashes.includes(item.param) || values.has(item.param) || item.error ||
+            !Array.isArray(item.result)) {
+          throw new Error('Invalid Assisted testnet script response');
+        }
+        values.set(item.param, item.result);
+      }
+      return values;
+    }
+    const histories = readBatch(historyBatch);
+    const unspent = readBatch(unspentBatch);
+    return hashes.map((hash) => ({ history: histories.get(hash)!, unspent: unspent.get(hash)! }));
+  }
+
   public static async serverFeatures() {
     ElectrumClient.checkConnection();
     const generation = connectionGeneration;

@@ -27,7 +27,7 @@ const { SIGHASH_ALL } = bitcoin.Transaction;
 const maxPsbtLength = 100 * 1024;
 const activeBackupScopes = new Set<string>();
 
-type Operation = 'prepare' | 'backup' | 'restore' | 'sign';
+type Operation = 'prepare' | 'backup' | 'restore' | 'inspect' | 'sign';
 
 interface Session {
   accountId: string;
@@ -523,6 +523,24 @@ export function createAssistedTestnetMobileKey(authority: AssistedMobileKeyAutho
           seed?.fill(0);
         }
       });
+    },
+
+    /** Read the bound native identity before showing a deposit address. */
+    async inspect(expected: PolicyExpectation): Promise<RecoverableMobileSigner> {
+      const session = capture('inspect');
+      if (expected.descriptor !== session.reviewedDescriptor) {
+        throw new Error('Mobile Key requires the independently held wallet descriptor');
+      }
+      const { binding, mobile } = bindPolicy(session.scope, expected);
+      const seed = decodeNativeBytes(
+        await session.store.readBoundSeedBase64(session.scope, binding), 32
+      );
+      try {
+        session.check();
+        return requireIdentity(seed, mobile);
+      } finally {
+        seed.fill(0);
+      }
     },
 
     async sign(request: SignRequest): Promise<string> {

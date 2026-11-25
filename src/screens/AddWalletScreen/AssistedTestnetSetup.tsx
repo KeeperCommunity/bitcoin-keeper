@@ -2,6 +2,7 @@ import React, {
   createContext,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -10,8 +11,10 @@ import React, {
 import { Button, ScrollView, Text, TextInput, View } from 'react-native';
 import { createTrialDeviceAuthority } from 'src/services/assistedMultisig/deviceAuthority';
 import { selectTrialDocument } from 'src/services/assistedMultisig/deviceDocuments';
-import { restoreDeviceBackup } from 'src/services/assistedMultisig/deviceRecovery';
+import { restoreDeviceWallet } from 'src/services/assistedMultisig/deviceRecovery';
 import { createDeviceSetup } from 'src/services/assistedMultisig/deviceSetup';
+import { type AssistedWalletAccess } from 'src/services/assistedMultisig/walletOperations';
+import AssistedTestnetWallet from './AssistedTestnetWallet';
 import {
   AssistedTestnetTrialProvider,
   type AssistedTestnetSetupProps,
@@ -63,9 +66,10 @@ function Setup({ context, isCurrent, onExit }: AssistedTestnetSetupProps) {
   const [info, setInfo] = useState(initial?.pending?.descriptor ?? '');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [wallet, setWallet] = useState<AssistedWalletAccess>();
   const inFlight = useRef(false);
   async function advance() {
-    if (!setup || inFlight.current || !current.current() || step === 'done') return;
+    if (!setup || inFlight.current || !current.current()) return;
     inFlight.current = true;
     setBusy(true);
     setError('');
@@ -105,6 +109,11 @@ function Setup({ context, isCurrent, onExit }: AssistedTestnetSetupProps) {
           message = await setup.enroll(input);
           next = 'done';
           break;
+        case 'done': {
+          const opened = await setup.openEnrolledWallet();
+          if (current.current()) setWallet(opened);
+          return;
+        }
       }
       if (current.current()) {
         setInfo(message);
@@ -131,6 +140,9 @@ function Setup({ context, isCurrent, onExit }: AssistedTestnetSetupProps) {
         <Button title="Close" onPress={onExit} />
       </View>
     );
+  if (wallet && current.current()) {
+    return <AssistedTestnetWallet access={wallet} onExit={() => setWallet(undefined)} />;
+  }
   const hasInput = ['server', 'confirm', 'hardware', 'policy', 'enroll'].includes(step);
   return (
     <ScrollView
@@ -168,7 +180,11 @@ function Setup({ context, isCurrent, onExit }: AssistedTestnetSetupProps) {
         />
       )}
       {!!error && <Text accessibilityRole="alert">{error}</Text>}
-      {step !== 'done' && <Button title={labels[step]} onPress={advance} disabled={busy} />}
+      <Button
+        title={step === 'done' ? 'Open Testnet4 wallet' : labels[step]}
+        onPress={advance}
+        disabled={busy}
+      />
       <View>
         <Button title="Close" onPress={onExit} />
       </View>
@@ -184,24 +200,73 @@ function TrialTools() {
   const [secret, setSecret] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  const [wallet, setWallet] = useState<AssistedWalletAccess>();
   const lock = useRef(false);
+  const mounted = useRef(true);
+  const recoveryLease = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      recoveryLease.current = null;
+    };
+  }, []);
   if (!device.canProvision()) return null;
-  async function perform(action: () => Promise<string>) {
-    if (lock.current) return;
+  async function perform(action: () => Promise<string>, authorized = () => true) {
+    if (lock.current || !mounted.current || !authorized()) return;
     lock.current = true;
     setBusy(true);
     setMessage('');
     try {
-      setMessage(await action());
+      const result = await action();
+      if (mounted.current && authorized()) setMessage(result);
     } catch {
-      setMessage(
-        'The trial action did not complete. Check the reviewed account, network and selected information.'
-      );
+      if (mounted.current && authorized()) {
+        setMessage(
+          'The trial action did not complete. Check the reviewed account, network and selected information.'
+        );
+      }
     } finally {
       lock.current = false;
-      setBusy(false);
-      setSecret('');
+      if (mounted.current) {
+        setBusy(false);
+        if (authorized()) setSecret('');
+      }
     }
+  }
+  function closeRecovery() {
+    recoveryLease.current = null;
+    setWallet(undefined);
+    setRecovering(false);
+    setSecret('');
+    setDescriptor('');
+    setMessage('');
+  }
+
+  function restore() {
+    const lease = recoveryLease.current;
+    const getCurrent = () =>
+      mounted.current && lease && lease === recoveryLease.current
+        ? device.getRecoveryContext()
+        : null;
+    return perform(
+      async () => {
+        const result = await restoreDeviceWallet(getCurrent, descriptor.trim(), secret);
+        if (!getCurrent()) throw new Error('Recovery was closed');
+        const message = 'Mobile Key restored and verified: ' + result.fingerprint;
+        setRecovering(false);
+        setDescriptor('');
+        setSecret('');
+        if (result.wallet) {
+          setWallet(result.wallet);
+        } else {
+          recoveryLease.current = null;
+          setMessage(message);
+        }
+        return message;
+      },
+      () => !!getCurrent()
+    );
   }
   if (!approved)
     return (
@@ -219,6 +284,9 @@ function TrialTools() {
         {!!message && <Text>{message}</Text>}
       </View>
     );
+  if (wallet?.isCurrent()) {
+    return <AssistedTestnetWallet access={wallet} onExit={closeRecovery} />;
+  }
   return (
     <View style={{ padding: 12, gap: 8 }}>
       {recovering ? (
@@ -243,31 +311,8 @@ function TrialTools() {
             value={secret}
             onChangeText={setSecret}
           />
-          <Button
-            title="Restore Mobile Key from file"
-            disabled={busy}
-            onPress={() =>
-              perform(async () => {
-                const fp = await restoreDeviceBackup(
-                  device.getRecoveryContext,
-                  descriptor.trim(),
-                  secret
-                );
-                setRecovering(false);
-                setDescriptor('');
-                return 'Mobile Key restored and verified: ' + fp;
-              })
-            }
-          />
-          <Button
-            title="Cancel recovery"
-            disabled={busy}
-            onPress={() => {
-              setRecovering(false);
-              setSecret('');
-              setDescriptor('');
-            }}
-          />
+          <Button title="Restore Mobile Key from file" disabled={busy} onPress={restore} />
+          <Button title="Cancel recovery" onPress={closeRecovery} />
         </>
       ) : (
         <>
@@ -298,6 +343,7 @@ function TrialTools() {
             title="Restore an Assisted Mobile Key"
             disabled={busy}
             onPress={() => {
+              recoveryLease.current = Symbol('Assisted recovery');
               setSecret('');
               setMessage('');
               setRecovering(true);

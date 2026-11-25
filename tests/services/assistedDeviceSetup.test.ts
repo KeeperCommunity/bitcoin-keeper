@@ -183,6 +183,7 @@ it('runs Mobile, Server, ownership proof, review, independent file readback and 
   const h = harness();
   await expect(h.app.importHardware(keys[1].xfp)).rejects.toThrow('Server Key');
   const descriptor = await h.reviewed();
+  await expect(h.app.openEnrolledWallet()).rejects.toThrow('Verify enrollment');
   await expect(h.app.enroll('123456')).rejects.toThrow('backup');
   await expect(h.app.backup('ab'.repeat(32), descriptor + 'changed')).rejects.toThrow(
     'displayed policy'
@@ -196,6 +197,15 @@ it('runs Mobile, Server, ownership proof, review, independent file readback and 
     '/v3/validateSingerSetup',
     '/v3/enrollAssistedWallet',
   ]);
+  const opened = await h.app.openEnrolledWallet();
+  expect(opened).toMatchObject({ mode: 'enrolled', descriptor });
+  expect(opened.isCurrent()).toBe(true);
+  const draftSlot = [...mockStore.keys()].find(
+    (key) => key.endsWith('-policy') && !key.endsWith('-pending-policy')
+  )!;
+  mockStore.set(draftSlot, 'changed public draft');
+  expect(opened.isCurrent()).toBe(false);
+  await expect(h.app.openEnrolledWallet()).rejects.toThrow('draft does not match');
 });
 it('rejects a different saved document before enrollment and rejects a switched session', async () => {
   const h = harness();
@@ -213,6 +223,7 @@ it('resumes the same issued Server Key after restart, reauthenticates the recove
   await first.app.backup('ab12'.repeat(16), descriptor);
   const next = harness();
   expect(next.app.reopenLocalPending()).toEqual({ descriptor, enrolled: false });
+  await expect(next.app.openEnrolledWallet()).rejects.toThrow('Verify enrollment');
   await expect(next.app.prepareMobile()).rejects.toThrow('already has');
   await next.app.backup('ab12'.repeat(16), descriptor);
   await next.app.enroll('123456');

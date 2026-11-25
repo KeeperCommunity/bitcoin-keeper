@@ -3,7 +3,10 @@ import * as bitcoin from 'bitcoinjs-lib';
 import { Buffer } from 'buffer';
 import { createHash, randomBytes } from 'crypto';
 import { NativeModules } from 'react-native';
-import { restoreDeviceBackup } from 'src/services/assistedMultisig/deviceRecovery';
+import {
+  restoreDeviceBackup,
+  restoreDeviceWallet,
+} from 'src/services/assistedMultisig/deviceRecovery';
 import { selectTrialDocument } from 'src/services/assistedMultisig/deviceDocuments';
 import { recoveryCredentialId } from 'src/services/assistedMultisig/deviceProvision';
 jest.mock('src/services/assistedMultisig/deviceDocuments', () => ({
@@ -664,10 +667,33 @@ test.each([false, true])(
       await expect(restoreDeviceBackup(() => c, wallet.descriptor, hex)).rejects.toThrow();
     }
     expect(fresh.native.bridge.restoreSeedBase64).not.toHaveBeenCalled();
+    let open = true;
+    let finishPicker!: (value: string) => void;
+    (selectTrialDocument as jest.Mock).mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          finishPicker = resolve;
+        })
+    );
+    const canceled = expect(
+      restoreDeviceWallet(() => (open ? c : null), wallet.descriptor, hex)
+    ).rejects.toThrow('Recovery session changed');
+    open = false;
+    finishPicker(JSON.stringify(file));
+    await canceled;
+    expect(fresh.native.bridge.restoreSeedBase64).not.toHaveBeenCalled();
     (selectTrialDocument as jest.Mock).mockResolvedValue(JSON.stringify(file));
     expect(await restoreDeviceBackup(() => c, wallet.descriptor, hex)).toBe(
       wallet.mobile.masterFingerprint
     );
+    const restored = await restoreDeviceWallet(() => c, wallet.descriptor, hex);
+    expect(restored.fingerprint).toBe(wallet.mobile.masterFingerprint);
+    if (issuanceScope) {
+      expect(restored.wallet).toMatchObject({ mode: 'recovery', descriptor: wallet.descriptor });
+      expect(restored.wallet?.isCurrent()).toBe(true);
+    } else {
+      expect(restored.wallet).toBeNull();
+    }
     expect(fresh.native.identities()).toEqual(wallet.device.native.identities());
     expect(fresh.native.generations).toBe(0);
   }

@@ -18,6 +18,10 @@ import {
 } from 'src/services/wallets/recoverable/policyDraft';
 import { deriveRecoverableTestnetScriptVector } from 'src/services/wallets/recoverable/testnetScriptVector';
 import { createAssistedTestnetMobileKey } from 'src/services/wallets/recoverable/assistedTestnetMobileKey';
+import {
+  createAssistedTestnetDraftStorage,
+  type AssistedTestnetDraftStore,
+} from './testnetDraftStorage';
 import { createAssistedTestnetEnrollment } from './testnetEnrollment';
 import {
   type AssistedTestnetServerKeyScope,
@@ -25,7 +29,8 @@ import {
 } from './testnetService';
 import { exportTrialDocument, selectTrialDocument } from './deviceDocuments';
 import { digest, recoveryCredentialId } from './deviceProvision';
-import { type TrialContext } from './trialEligibility';
+import { recheckTrialEligibility, type TrialContext } from './trialEligibility';
+import { type AssistedWalletAccess } from './walletOperations';
 
 const bip32 = BIP32Factory(ecc);
 export function createDeviceSetup(
@@ -67,7 +72,7 @@ export function createDeviceSetup(
   let descriptor: string | undefined;
   const mobileKey = createAssistedTestnetMobileKey({
     getSession(operation) {
-      if (!isCurrent() || operation === 'sign' || operation === 'restore') return null;
+      if (!isCurrent() || (operation !== 'prepare' && operation !== 'backup')) return null;
       return {
         accountId: context.account.id,
         sessionId: context.session.id,
@@ -81,18 +86,16 @@ export function createDeviceSetup(
       return false;
     }, // Setup has no spend action.
   });
-  const enrollment = createAssistedTestnetEnrollment({
-    authority: requests,
-    storage: {
-      async read() {
-        check();
-        return local.getString(slot('policy')) ?? null;
-      },
-      async write(_scope, value) {
-        putIfAbsent(slot('policy'), value);
-      },
+  const storage: AssistedTestnetDraftStore = {
+    async read() {
+      check();
+      return local.getString(slot('policy')) ?? null;
     },
-  });
+    async write(_scope, value) {
+      putIfAbsent(slot('policy'), value);
+    },
+  };
+  const enrollment = createAssistedTestnetEnrollment({ authority: requests, storage });
   let mobile: RecoverableMobileSigner | undefined;
   let issued: Awaited<ReturnType<typeof enrollment.issue>> | undefined;
   let confirmed = false;
@@ -135,6 +138,43 @@ export function createDeviceSetup(
   }
   return {
     reopenLocalPending,
+    async openEnrolledWallet(): Promise<AssistedWalletAccess> {
+      const pending = reopenLocalPending();
+      const scope = issuanceScope;
+      if (!pending?.enrolled || !scope) throw new Error('Verify enrollment and backup first');
+      const pendingBytes = local.getString(slot('pending-policy'));
+      const enrolledBytes = local.getString(slot('policy'));
+      const draft = await createAssistedTestnetDraftStorage({
+        getTrialContext: () => requests.getTrialContext(),
+        storage,
+      }).load(currentPolicy());
+      function walletIsCurrent() {
+        try {
+          return (
+            isCurrent() &&
+            recheckTrialEligibility(context, requests.getTrialContext()).eligible &&
+            local.getString(serviceSlot) === scope.serviceOrigin &&
+            local.getString(slot('pending-policy')) === pendingBytes &&
+            local.getString(slot('policy')) === enrolledBytes &&
+            local.getString(slot('enrolled')) === pending.descriptor
+          );
+        } catch {
+          return false;
+        }
+      }
+      if (!draft || draft.descriptor !== pending.descriptor || !walletIsCurrent()) {
+        throw new Error('The enrolled Assisted wallet changed');
+      }
+      return Object.freeze({
+        mode: 'enrolled',
+        scope,
+        policy: draft.policy,
+        descriptor: draft.descriptor,
+        context,
+        isCurrent: walletIsCurrent,
+        requests,
+      });
+    },
     async prepareMobile() {
       check();
       requireOriginalService();
