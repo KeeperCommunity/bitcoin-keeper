@@ -26,6 +26,7 @@ import ToastErrorIcon from 'src/assets/images/toast_error.svg';
 import Colors from 'src/theme/Colors';
 import ThemedSvg from 'src/components/ThemedSvg.tsx/ThemedSvg';
 import ThemedColor from 'src/components/ThemedColor/ThemedColor';
+import { useAssistedTestnetTrial } from './assistedTestnetTrial';
 
 export function NumberInput({ value, onDecrease, onIncrease }) {
   const { colorMode } = useColorMode();
@@ -70,6 +71,7 @@ function AddNewWallet({ navigation, route }) {
   const [customConfigModalVisible, setCustomConfigModalVisible] = useState(false);
   const [showEnhancedOptionsModal, setShowEnhancedOptionsModal] = useState(false);
   const { vaultId, isAddInheritanceKeyFromParams } = route.params || {};
+  const assistedTrial = useAssistedTestnetTrial(vaultId == null && !isAddInheritanceKeyFromParams);
   const DashedCtaTextColor = ThemedColor({ name: 'DashedCtaTextColor' });
   const DashedCtaBorderColor = ThemedColor({ name: 'DashedCtaBorderColor' });
   const dashed_CTA_background = ThemedColor({ name: 'dashed_CTA_background' });
@@ -171,6 +173,8 @@ function AddNewWallet({ navigation, route }) {
     }
   };
 
+  if (assistedTrial.setup) return assistedTrial.setup;
+
   return (
     <ScreenWrapper barStyle="dark-content" backgroundcolor={`${colorMode}.primaryBackground`}>
       <WalletHeader title={walletText.selectYourWalletType} />
@@ -183,6 +187,18 @@ function AddNewWallet({ navigation, route }) {
             active={selectedWalletType === option.id}
           />
         ))}
+        {assistedTrial.canOpen && (
+          <OptionItem
+            option={{
+              icon: <ImportWalletIcon />,
+              title: 'Assisted Multisig',
+              onPress: assistedTrial.open,
+              testID: 'assisted-multisig-testnet',
+            }}
+            colorMode={colorMode}
+            active={false}
+          />
+        )}
         <Pressable
           onPress={() => {
             setCustomConfigModalVisible(true);
@@ -325,7 +341,7 @@ function AddNewWallet({ navigation, route }) {
 const OptionItem = ({ option, colorMode, active }) => {
   const borderColor = active ? `${colorMode}.dashedButtonBorderColor` : `${colorMode}.separator`;
   return (
-    <Pressable onPress={option.onPress}>
+    <Pressable onPress={option.onPress} testID={option.testID}>
       <Box
         style={styles.optionCTR}
         backgroundColor={`${colorMode}.boxSecondaryBackground`}
