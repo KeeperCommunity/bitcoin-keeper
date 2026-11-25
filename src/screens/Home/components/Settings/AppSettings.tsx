@@ -168,7 +168,13 @@ const styles = StyleSheet.create({
   },
 });
 
-const OptionItem = ({ option, colorMode, active }) => (
+interface OptionItemProps {
+  option: { id: NetworkType; label: string; onPress: () => void };
+  colorMode: ReturnType<typeof useColorMode>['colorMode'];
+  active: boolean;
+}
+
+const OptionItem = ({ option, colorMode, active }: OptionItemProps) => (
   <Pressable
     accessibilityRole="radio"
     accessibilityState={{ checked: active }}

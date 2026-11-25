@@ -1,7 +1,7 @@
 import React from 'react';
 import { Box, useColorMode, View } from '@gluestack-ui/themed-native-base';
 import Text from 'src/components/KeeperText';
-import { StyleSheet, TouchableOpacity } from 'react-native';
+import { StyleSheet, type TextProps, TouchableOpacity } from 'react-native';
 import { hp, windowWidth, wp } from 'src/constants/responsive';
 import CircleIconWrapper from 'src/components/CircleIconWrapper';
 import usePlan from 'src/hooks/usePlan';
@@ -23,13 +23,12 @@ interface SettingCardItemProps {
   onRightPress?: () => void;
 }
 
-interface SettingCardProps {
+interface SettingCardProps extends Pick<TextProps, 'allowFontScaling'> {
   backgroundColor?: string;
   borderColor?: any;
   header?: string;
   titleColor?: string;
   subtitleColor?: string;
-  allowFontScaling?: boolean;
   items: SettingCardItemProps[];
 }
 
