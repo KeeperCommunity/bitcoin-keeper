@@ -77,13 +77,15 @@ const BUILD_ENVIRONMENT = Object.freeze([
   'DEVELOPER_DIR', 'SDKROOT', 'BUNDLE_GEMFILE', 'BUNDLE_PATH', 'BUNDLE_DEPLOYMENT', 'BUNDLE_FROZEN',
   'GEM_HOME', 'GEM_PATH', 'RUBY_ROOT', 'RUBY_ENGINE', 'FASTLANE_SKIP_UPDATE_CHECK',
   'FASTLANE_OPT_OUT_USAGE', 'BUNDLETOOL_JAR', 'KEEPER_PACKAGE_OVERLAY_PATH',
-  'KEEPER_EXPECTED_CERT_SHA256', 'KEEPER_EXPECTED_CONFIG_SHA256', 'KEEPER_IOS_TEAM_ID',
+  'KEEPER_EXPECTED_CERT_SHA256', 'KEEPER_DIRECT_APK_CERT_SHA256', 'KEEPER_EXPECTED_CONFIG_SHA256', 'KEEPER_IOS_TEAM_ID',
   'KEEPER_IOS_PROFILE_UUID',
 ]);
 const OPERATION_SECRETS = Object.freeze({
   'ios-signed-build': ['KEEPER_PRODUCTION_CONFIG_BASE64', 'KEEPER_IOS_P12_BASE64',
     'KEEPER_IOS_P12_PASSWORD', 'KEEPER_IOS_PROFILE_BASE64'],
   'android-signed-build': ['KEEPER_PRODUCTION_CONFIG_BASE64', 'KEEPER_ANDROID_KEYSTORE_BASE64',
+    'STORE_PASSWORD', 'KEY_PASSWORD', 'KEY_ALIAS'],
+  'android-apk-signed-build': ['KEEPER_PRODUCTION_CONFIG_BASE64', 'KEEPER_ANDROID_KEYSTORE_BASE64',
     'STORE_PASSWORD', 'KEY_PASSWORD', 'KEY_ALIAS'],
   'testflight-upload': ['KEEPER_ASC_KEY_ID', 'KEEPER_ASC_ISSUER_ID', 'KEEPER_ASC_KEY_BASE64'],
   'play-internal-upload': ['KEEPER_PLAY_SERVICE_ACCOUNT'],
@@ -172,6 +174,10 @@ async function run(stage, { github, context, env = process.env, pinReader, priva
     env: { PATH: clean.PATH, HOME: clean.HOME }, encoding: 'utf8' }).trim() === request.sourceSha,
   'CHECKOUT_SOURCE_MISMATCH');
   demand(/^[1-9]\d{0,8}$/.test(env.GITHUB_RUN_ATTEMPT || ''), 'CURRENT_ATTEMPT_REQUIRED');
+  if (stage !== 'plan' && request.operation === 'android-apk-signed-build') {
+    demand(env.KEEPER_DIRECT_APK_CERT_SHA256 === request.identitySha256 &&
+      env.KEEPER_EXPECTED_CERT_SHA256 === request.identitySha256, 'DIRECT_APK_CERTIFICATE_UNVERIFIED');
+  }
   const options = { pinReader, privateGithub, fetchImpl, stage, workerAttempt: Number(env.GITHUB_RUN_ATTEMPT) };
   const fresh = () => gate.collectEvidenceWithSDK(request, root, github, context, options);
   let evidence = await fresh();
@@ -238,6 +244,10 @@ async function run(stage, { github, context, env = process.env, pinReader, priva
     const executionEnv = { ...childEnvironment(env, request.operation), KEEPER_PRIVATE_DIRECTORY: directory };
     execFileSync('python3', [adapter, 'execute', contextFile, root], {
       env: executionEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    if (request.operation === 'android-apk-signed-build') {
+      // Make sure source, actor and actual private custody still hold after the build.
+      gate.validateEvidence(request, await fresh());
+    }
     if (env.GITHUB_OUTPUT) fs.appendFileSync(env.GITHUB_OUTPUT,
       'artifact_dir=' + path.join(env.RUNNER_TEMP, 'keeper-release-output') + '\n');
     return { state: 'APPROVED_OPERATION_COMPLETED', further_operation_authorized: false };

@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { workerRequest, validateArtifactRun, excludeOwnExecutionChecks } = require('./protected-release-worker.cjs');
+const { workerRequest, validateArtifactRun, excludeOwnExecutionChecks, childEnvironment } = require('./protected-release-worker.cjs');
 const { approvalBody } = require('./protected-release-plan.cjs');
 function fixture(operation = 'ios-signed-build') {
   const source = 'a'.repeat(40);
@@ -21,6 +21,29 @@ test('signed build requires current canonical installed source and exact metadat
   input.arbitrary_secret = 'never-pass-through';
   assert.throws(() => workerRequest({ ...env, KEEPER_RELEASE_REQUEST_JSON: JSON.stringify(input) }));
 });
+test('direct APK request rejects public custody and cannot select Play credentials or producer identity', () => {
+  const { env, input } = fixture('android-signed-build');
+  input.operation = 'android-apk-signed-build';
+  env.KEEPER_RELEASE_REQUEST_JSON = JSON.stringify(input);
+  assert.throws(() => workerRequest(env), /PRIVATE_APK_CUSTODY_REQUIRED/);
+  env.GITHUB_REPOSITORY = 'KeeperCommunity/bitcoin-keeper-private';
+  const request = workerRequest(env);
+  assert.equal(request.operation, 'android-apk-signed-build');
+  assert.throws(() => workerRequest({ ...env, GITHUB_SHA: 'b'.repeat(40) }), /SIGNING_REQUIRES_INSTALLED_CANONICAL_SOURCE/);
+  const child = childEnvironment({ KEEPER_ANDROID_KEYSTORE_BASE64: 'fixture-key',
+    KEEPER_DIRECT_APK_CERT_SHA256: 'c'.repeat(64), KEEPER_PLAY_SERVICE_ACCOUNT: 'fixture-play',
+    KEEPER_ASC_KEY_BASE64: 'fixture-ios', KEEPER_RELAY_READER_PRIVATE_KEY: 'fixture-relay' }, request.operation);
+  assert.equal(child.KEEPER_ANDROID_KEYSTORE_BASE64, 'fixture-key');
+  assert.equal(child.KEEPER_DIRECT_APK_CERT_SHA256, 'c'.repeat(64));
+  for (const key of ['KEEPER_PLAY_SERVICE_ACCOUNT', 'KEEPER_ASC_KEY_BASE64', 'KEEPER_RELAY_READER_PRIVATE_KEY']) {
+    assert.equal(child[key], undefined);
+  }
+  const f = privateArtifactFixture();
+  Object.assign(f.request, { operation: 'play-internal-upload' });
+  Object.assign(f.receipt, { operation: 'android-apk-signed-build' });
+  assert.throws(() => validateArtifactRun(f.request, f.artifact, f.run, f.receipt), /SIGNED_RECEIPT_MISMATCH/);
+});
+
 test('human receipt is optional, but other exact request fields remain required', () => {
   const { input, env } = fixture();
   delete input.approval_comment_id;

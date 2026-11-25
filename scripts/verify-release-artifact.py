@@ -67,8 +67,8 @@ def verify_channel(archive, suffix, info=None, app_prefix=None):
         raise ValueError("Live pairing channel absent from packaged native configuration")
 
 
-def output(command):
-    result = subprocess.run(command, capture_output=True, text=True)
+def output(command, *, env=None):
+    result = subprocess.run(command, capture_output=True, text=True, env=env)
     if result.returncode:
         raise ValueError(f"{Path(command[0]).name} failed; inspect tool/environment configuration")
     return result.stdout
@@ -86,8 +86,9 @@ def android_tool(name, override):
     return name
 
 
-def inspect(path, manifest):
+def inspect(path, manifest, *, android_certificate=None, android_build_tools=None, android_tool_env=None):
     suffix = path.suffix.lower()
+    tool_kwargs = {"env": android_tool_env} if android_tool_env is not None else {}
     with zipfile.ZipFile(path) as archive:
         if suffix == ".ipa":
             names = [n for n in archive.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)]
@@ -100,7 +101,8 @@ def inspect(path, manifest):
             bundle = archive.read(app_prefix + "/main.jsbundle")
             verify_channel(archive, suffix, info=info, app_prefix=app_prefix)
         elif suffix == ".apk":
-            text = output([android_tool("aapt2", "AAPT2"), "dump", "badging", str(path)])
+            aapt2 = android_build_tools / "aapt2" if android_build_tools else android_tool("aapt2", "AAPT2")
+            text = output([aapt2, "dump", "badging", str(path)], **tool_kwargs)
             match = re.search(r"package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'", text)
             if not match:
                 raise ValueError("Cannot read APK package/version metadata")
@@ -131,8 +133,11 @@ def inspect(path, manifest):
               "channelUrl": "verified",
               "signing": "separate verification required"}
     if suffix == ".apk":
-        certs = output([android_tool("apksigner", "APKSIGNER"), "verify", "--print-certs", str(path)])
-        expected = os.environ.get("KEEPER_ANDROID_CERT_SHA256", "").lower().replace(":", "")
+        apksigner = android_build_tools / "apksigner" if android_build_tools else android_tool("apksigner", "APKSIGNER")
+        certs = output([apksigner, "verify", "--print-certs", str(path)], **tool_kwargs)
+        if android_certificate is None:
+            android_certificate = os.environ.get("KEEPER_ANDROID_CERT_SHA256", "")
+        expected = android_certificate.lower().replace(":", "")
         if not re.fullmatch(r"[0-9a-f]{64}", expected):
             raise ValueError("Set KEEPER_ANDROID_CERT_SHA256 to the independently verified release certificate")
         actual = re.findall(r"certificate SHA-256 digest: ([0-9a-fA-F]+)", certs)

@@ -123,6 +123,7 @@ jobs:
       KEEPER_RELEASE_REQUEST_JSON: ${{ inputs.request_json }}
       KEEPER_CANDIDATE_PATH: ${{ github.workspace }}/candidate
       KEEPER_EXPECTED_CERT_SHA256: ${{ vars.KEEPER_RELEASE_CERT_SHA256 }}
+      KEEPER_DIRECT_APK_CERT_SHA256: ${{ vars.KEEPER_DIRECT_APK_CERT_SHA256 }}
       KEEPER_EXPECTED_CONFIG_SHA256: ${{ vars.KEEPER_PRODUCTION_CONFIG_SHA256 }}
       KEEPER_IOS_TEAM_ID: ${{ vars.KEEPER_IOS_TEAM_ID }}
       KEEPER_IOS_PROFILE_UUID: ${{ vars.KEEPER_IOS_PROFILE_UUID }}
@@ -176,19 +177,19 @@ jobs:
         if: needs.plan.outputs.operation == 'ios-signed-build'
         run: python3 driver/scripts/cloud_release_worker.py ruby-lock-check candidate unused
       - name: Install pinned bundletool without credentials
-        if: needs.plan.outputs.platform == 'android'
+        if: needs.plan.outputs.platform == 'android' && needs.plan.outputs.operation != 'android-apk-signed-build'
         run: |
           curl --fail --location --silent --show-error https://github.com/google/bundletool/releases/download/1.18.1/bundletool-all-1.18.1.jar --output "$RUNNER_TEMP/keeper-bundletool.jar"
           echo "675786493983787ffa11550bdb7c0715679a44e1643f3ff980a529e9c822595c  $RUNNER_TEMP/keeper-bundletool.jar" | sha256sum --check --status
           echo "BUNDLETOOL_JAR=$RUNNER_TEMP/keeper-bundletool.jar" >> "$GITHUB_ENV"
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
-        if: needs.plan.outputs.operation == 'android-signed-build'
+        if: needs.plan.outputs.platform == 'android' && endsWith(needs.plan.outputs.operation, '-signed-build')
         with:
           cmdline-tools-version: '13114758'
           packages: platform-tools
           log-accepted-android-sdk-licenses: false
       - name: Install reviewed Android build inputs without credentials
-        if: needs.plan.outputs.operation == 'android-signed-build'
+        if: needs.plan.outputs.platform == 'android' && endsWith(needs.plan.outputs.operation, '-signed-build')
         run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'ndk;27.1.12297006' 'cmake;3.22.1'
       - name: Prepare canonical native dependencies without credentials
         if: endsWith(needs.plan.outputs.operation, '-signed-build')
@@ -278,6 +279,7 @@ jobs:
         with:
           script: *current-installed-release-sdk
       - name: Retain only the signed artifact or operation receipt
+        if: needs.plan.outputs.operation != 'android-apk-signed-build' || (github.repository == 'KeeperCommunity/bitcoin-keeper-private' && github.repository_id == '839671816' && github.event.repository.private == true)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: keeper-approved-release-${{ github.run_id }}-${{ github.run_attempt }}

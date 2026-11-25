@@ -20,6 +20,52 @@ spec.loader.exec_module(worker)
 
 
 class WorkerTests(unittest.TestCase):
+    def test_direct_apk_build_requires_current_output_and_independent_certificate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            output = root / "android/app/build/outputs/apk/production/release/app-production-release.apk"
+            output.parent.mkdir(parents=True)
+            certificate = b"synthetic signer certificate"
+            context = {"operation": "android-apk-signed-build",
+                       "identitySha256": hashlib.sha256(certificate).hexdigest()}
+            env = {"STORE_PASSWORD": "synthetic", "KEY_PASSWORD": "synthetic", "KEY_ALIAS": "synthetic"}
+            for mode in ("passed", "missing", "stale", "symlink", "wrong-certificate"):
+                with self.subTest(mode=mode):
+                    def fake_run(args, **kwargs):
+                        if args[0] == "keytool":
+                            return b"unrelated" if mode == "wrong-certificate" else certificate
+                        if pathlib.Path(args[0]).name == "gradlew":
+                            self.assertIn(":app:assembleProductionRelease", args)
+                            self.assertNotIn(":app:bundleProductionRelease", args)
+                            if mode == "passed":
+                                output.write_bytes(b"synthetic APK")
+                            elif mode == "symlink":
+                                sibling = root / "stale.apk"
+                                sibling.write_bytes(b"other APK")
+                                output.symlink_to(sibling)
+                        return b""
+                    if mode == "stale":
+                        output.write_bytes(b"stale APK")
+                    with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(worker, "decode_secret"), \
+                            mock.patch.object(worker, "run", side_effect=fake_run) as run:
+                        if mode == "passed":
+                            self.assertEqual(worker.build_android(root, root, context), output)
+                        else:
+                            with self.assertRaises(ValueError):
+                                worker.build_android(root, root, context)
+                        if mode in ("stale", "wrong-certificate"):
+                            self.assertFalse(any("gradlew" in str(call.args[0][0]) for call in run.call_args_list))
+                    output.unlink(missing_ok=True)
+
+    def test_public_apk_tools_receive_no_signing_or_client_config_inputs(self):
+        with mock.patch.dict(os.environ, {
+            "PATH": "/fixture/bin", "JAVA_HOME": "/fixture/java",
+            "KEEPER_ANDROID_KEYSTORE_BASE64": "synthetic", "KEY_PASSWORD": "synthetic",
+            "STORE_PASSWORD": "synthetic", "KEEPER_PRODUCTION_CONFIG_BASE64": "synthetic",
+        }, clear=True):
+            self.assertEqual(worker.public_tool_environment(),
+                             {"PATH": "/fixture/bin", "JAVA_HOME": "/fixture/java"})
+
     def test_repository_receipt_names_actual_finite_custody(self):
         private = worker.repository_receipt({'repository': 'KeeperCommunity/bitcoin-keeper-private'})
         self.assertEqual(private, {'repository': 'KeeperCommunity/bitcoin-keeper-private',
@@ -125,6 +171,43 @@ class WorkerTests(unittest.TestCase):
         for data, expected in [(valid, '0' * 64), (valid + b'STORE_PASSWORD=synthetic-secret\n', None), (valid + b'RELAY=https://duplicate.invalid/\n', None)]:
             with self.assertRaises(ValueError):
                 worker.validate_client_config(data, expected or hashlib.sha256(data).hexdigest())
+
+    def test_shipped_optional_client_fields_keep_exact_digest_and_public_formats(self):
+        # A toy SubjectPublicKeyInfo with RSA public numbers only.
+        rsa_public = bytes.fromhex('301b300d06092a864886f70d0101010500030a0030070202050f020103')
+        public_key = base64.b64encode(rsa_public)
+        base = (b'CHANNEL_URL=https://channel.example.invalid/\nENVIRONMENT=PRODUCTION\n'
+                b'RELAY=https://relay.example.invalid/\nSIGNING_SERVER_TESTNET=https://test.example.invalid/\n'
+                b'SIGNING_SERVER_MAINNET=https://main.example.invalid/\n'
+                b'HEXA_ID_TESTNET=' + b'1' * 64 + b'\nHEXA_ID_MAINNET=' + b'2' * 64 + b'\n')
+        fields = {
+            b'WEB_CLIENT_ID': b'fixture-id.apps.googleusercontent.com',
+            b'KEEPER_HWI': b'https://hwi.example.invalid/fixture/',
+            b'SIGNING_SERVER_RSA_PUBKEY': (b'-----BEGIN PUBLIC KEY----- ' + public_key[:20] + b' '
+                                           + public_key[20:] + b' -----END PUBLIC KEY-----'),
+        }
+
+        def config(optional):
+            return base + b''.join(key + b'=' + value + b'\n' for key, value in optional.items())
+
+        reviewed = config(fields)
+        pin = hashlib.sha256(reviewed).hexdigest()
+        worker.validate_client_config(reviewed, pin)
+        with self.assertRaises(ValueError):
+            worker.validate_client_config(reviewed + b'\n', pin)
+        for name, value in (
+            (b'WEB_CLIENT_ID', b'fixture-client-secret'),
+            (b'KEEPER_HWI', b'http://hwi.example.invalid/'),
+            (b'KEEPER_HWI', b'https://hwi.example.invalid/?token=fixture'),
+            (b'KEEPER_HWI', b'https://user:fixture@hwi.example.invalid/'),
+            (b'SIGNING_SERVER_RSA_PUBKEY', b'-----BEGIN PRIVATE KEY----- ' + public_key + b' -----END PRIVATE KEY-----'),
+            (b'SIGNING_SERVER_RSA_PUBKEY', b'-----BEGIN PUBLIC KEY----- ZmFrZQ== -----END PUBLIC KEY-----'),
+            (b'SIGNING_SERVER_RSA_PUBKEY', b'-----BEGIN PUBLIC KEY----- '
+             + base64.b64encode(rsa_public + b'fixture') + b' -----END PUBLIC KEY-----'),
+        ):
+            with self.subTest(field=name), self.assertRaises(ValueError):
+                invalid = config({**fields, name: value})
+                worker.validate_client_config(invalid, hashlib.sha256(invalid).hexdigest())
 
     def test_zip_rejects_path_escape_symlink_extra_file_and_duplicate(self):
         with tempfile.TemporaryDirectory() as tmp:

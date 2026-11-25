@@ -10,6 +10,7 @@ const live = require('./live-store-request.cjs');
 const operations = {
   'ios-signed-build': 'keeper-release-ios',
   'android-signed-build': 'keeper-release-android',
+  'android-apk-signed-build': 'keeper-release-android',
   'testflight-upload': 'keeper-release-ios',
   'play-internal-upload': 'keeper-release-android',
   'ios-submit-review': 'keeper-release-ios',
@@ -36,6 +37,7 @@ function requestFromEnvironment(env) {
     approvalCommentId: env.KEEPER_APPROVAL_COMMENT_ID || 'none',
   };
   requireCondition([profiles.PUBLIC.repository, profiles.PRIVATE.repository].includes(request.repository) && request.ref === 'refs/heads/sprint', 'UNTRUSTED_DRIVER_REF');
+  requireCondition(request.operation !== 'android-apk-signed-build' || request.repository === profiles.PRIVATE.repository, 'PRIVATE_APK_CUSTODY_REQUIRED');
   requireCondition(sha.test(request.driverSha || '') && sha.test(request.sourceSha || ''), 'INVALID_IMMUTABLE_SOURCE');
   requireCondition(Object.hasOwn(operations, request.operation || ''), 'UNSUPPORTED_OPERATION');
   requireCondition(/^\d+\.\d+\.\d+$/.test(request.version || '') && request.releaseRef === `release/${request.version}`, 'INVALID_RELEASE_REF_VERSION');

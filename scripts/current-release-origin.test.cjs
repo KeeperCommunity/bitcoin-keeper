@@ -305,6 +305,21 @@ test('full synthetic private release origin keeps actual repository and branded 
 });
 
 
+test('direct APK source proof requires the actual private release repository', async () => {
+  const profile = require('../.github/native/release_repository_profiles.cjs').PRIVATE;
+  const privateFixture = fixture({ profile });
+  privateFixture.request.operation = 'android-apk-signed-build';
+  const proof = await privateFixture.collect();
+  assert.equal(proof.repository, profile.repository);
+  assert.equal(proof.execution_allowed, false);
+  assert(privateFixture.driver.isCurrentReleaseOrigin(proof, privateFixture.request));
+
+  const publicFixture = fixture();
+  publicFixture.request.operation = 'android-apk-signed-build';
+  await assert.rejects(publicFixture.collect(), /PRIVATE_APK_CUSTODY_REQUIRED/);
+  assert.deepEqual(publicFixture.calls, []);
+});
+
 test('private complete backup replacement cannot be omitted, skipped, failed or left without cleanup', async () => {
   const profile = require('../.github/native/release_repository_profiles.cjs').PRIVATE;
   for (const mutate of [f => { f.jobs[100] = f.jobs[100].filter(j => j.name !== 'Protected backup v3 proof'); },

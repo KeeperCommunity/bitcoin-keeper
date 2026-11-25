@@ -16,7 +16,7 @@ const id = value => Number.isSafeInteger(value) && value > 0;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const live = require('./live-store-request.cjs');
-const OPERATIONS = new Set(['ios-signed-build', 'android-signed-build', 'testflight-upload', 'play-internal-upload', ...live.operations]);
+const OPERATIONS = new Set(['ios-signed-build', 'android-signed-build', 'android-apk-signed-build', 'testflight-upload', 'play-internal-upload', ...live.operations]);
 const requestFields = ['repository', 'ref', 'driverSha', 'sourceSha', 'releaseRef', 'operation',
   'version', 'build', 'artifactSha256', 'approvalCommentId', 'identitySha256', 'configSha256', 'artifactId'];
 // Entries are exact, independently reviewed workflow bytes. The only
@@ -427,6 +427,7 @@ async function collectCurrentReleaseOrigin(github, context, request, options = {
     demand([profiles.PUBLIC.repository, profiles.PRIVATE.repository].includes(context.repo?.owner + '/' + context.repo?.repo),
       'RELEASE_ORIGIN_CURRENT_INSTALLED_SOURCE_REQUIRED');
     const profile = profiles.forContext(context), REPOSITORY = profile.repository;
+    demand(request.operation !== 'android-apk-signed-build' || profile.private, 'RELEASE_ORIGIN_PRIVATE_APK_CUSTODY_REQUIRED');
     demand(OPERATIONS.has(request.operation) && request.repository === REPOSITORY && request.ref === 'refs/heads/sprint' &&
       SHA.test(request.sourceSha) && request.sourceSha === request.driverSha && request.sourceSha === context.sha &&
       context.eventName === 'workflow_dispatch' && context.ref === 'refs/heads/sprint' &&

@@ -18,6 +18,8 @@ on:
       - 'scripts/test_cloud_release_inventory.py'
       - 'scripts/cloud_release_worker.py'
       - 'scripts/test_cloud_release_worker.py'
+      - 'scripts/verify-release-artifact.py'
+      - 'scripts/release/**'
       - 'scripts/release-version.cjs'
       - 'scripts/test_cloud_upload_adapters.rb'
       - 'release/cloud/**'
@@ -58,6 +60,7 @@ jobs:
           python3 -B -m unittest discover -s scripts -p 'test_cloud_release_inventory.py'
           python3 -B -m unittest discover -s scripts -p 'test_release_artifact.py'
           python3 -B -m unittest discover -s scripts -p 'test_cloud_release_worker.py'
+          python3 -B -m unittest discover -s scripts/release -p 'test_verify_direct_apk.py'
           python3 -B -m unittest discover -s scripts -p 'test_live_store_*.py'
           ruby scripts/test_cloud_upload_adapters.rb
       - name: Verify exact source after checks

@@ -19,9 +19,10 @@ import shutil
 import subprocess
 import sys
 import zipfile
+from urllib.parse import urlsplit
 
 APP_ID = {"ios": "io.hexawallet.keeper", "android": "io.hexawallet.bitcoinkeeper"}
-CLIENT_KEYS = set("CHANNEL_URL ENVIRONMENT RELAY SIGNING_SERVER_TESTNET SIGNING_SERVER_MAINNET HEXA_ID_TESTNET HEXA_ID_MAINNET ADDRESS BIP85_IMAGE_ENCRYPTIONKEY_DERIVATION_PATH ENC_KEY_STORAGE_IDENTIFIER GAP_LIMIT LETS_EXCHANGE_BASE_URL RENEWAL_WINDOW SENTRY_DNS WALLET_INSTANCE_SERIES".split())
+CLIENT_KEYS = set("CHANNEL_URL ENVIRONMENT RELAY SIGNING_SERVER_TESTNET SIGNING_SERVER_MAINNET HEXA_ID_TESTNET HEXA_ID_MAINNET ADDRESS BIP85_IMAGE_ENCRYPTIONKEY_DERIVATION_PATH ENC_KEY_STORAGE_IDENTIFIER GAP_LIMIT LETS_EXCHANGE_BASE_URL RENEWAL_WINDOW SENTRY_DNS WALLET_INSTANCE_SERIES WEB_CLIENT_ID KEEPER_HWI SIGNING_SERVER_RSA_PUBKEY".split())
 CURRENT_STAGE = "input-validation"
 CLEANUP_FAILED = False
 
@@ -32,8 +33,11 @@ def demand(condition):
 
 
 def digest(path):
+    hasher = hashlib.sha256()
     with pathlib.Path(path).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 def run(arguments, *, env=None, cwd=None, data=None):
@@ -43,6 +47,12 @@ def run(arguments, *, env=None, cwd=None, data=None):
                             stderr=subprocess.PIPE, env=env, cwd=cwd, check=False)
     demand(result.returncode == 0)
     return result.stdout
+
+
+def public_tool_environment():
+    names = ("PATH", "JAVA_HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL",
+             "SYSTEMROOT", "WINDIR")
+    return {name: os.environ[name] for name in names if name in os.environ}
 
 
 def decode_secret(name, target):
@@ -57,14 +67,31 @@ def decode_secret(name, target):
 
 def validate_client_config(data, expected):
     demand(hashlib.sha256(data).hexdigest() == expected)
-    names = []
+    values = {}
     for line in data.decode("utf8").splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         match = re.fullmatch(r"([A-Z][A-Z0-9_]*)=([^\r\n]*)", line)
-        demand(match is not None and match[1] in CLIENT_KEYS and match[1] not in names)
-        names.append(match[1])
-    demand(set("CHANNEL_URL ENVIRONMENT RELAY SIGNING_SERVER_TESTNET SIGNING_SERVER_MAINNET HEXA_ID_TESTNET HEXA_ID_MAINNET".split()) <= set(names))
+        demand(match is not None and match[1] in CLIENT_KEYS and match[1] not in values)
+        values[match[1]] = match[2]
+    demand(set("CHANNEL_URL ENVIRONMENT RELAY SIGNING_SERVER_TESTNET SIGNING_SERVER_MAINNET HEXA_ID_TESTNET HEXA_ID_MAINNET".split()) <= values.keys())
+
+    if "WEB_CLIENT_ID" in values:
+        demand(re.fullmatch(r"[A-Za-z0-9-]+\.apps\.googleusercontent\.com", values["WEB_CLIENT_ID"]) is not None)
+    if "KEEPER_HWI" in values:
+        hwi = values["KEEPER_HWI"]
+        demand(hwi.startswith("https://") and not re.search(r"[\s\\?#]", hwi))
+        url = urlsplit(hwi)
+        demand(bool(url.hostname) and url.username is None and url.password is None)
+        demand(url.port is None or 0 < url.port <= 65535)
+    if "SIGNING_SERVER_RSA_PUBKEY" in values:
+        # The reviewed dotenv stores this SPKI public key on one line.
+        pem = re.fullmatch(r"-----BEGIN PUBLIC KEY-----([A-Za-z0-9+/= ]+)-----END PUBLIC KEY-----",
+                           values["SIGNING_SERVER_RSA_PUBKEY"].strip())
+        demand(pem is not None)
+        der = base64.b64decode(pem[1].replace(" ", ""), validate=True)
+        demand(run(["openssl", "rsa", "-pubin", "-inform", "DER", "-pubout", "-outform", "DER"],
+                   data=der, env=public_tool_environment()) == der)
 
 
 def package_overlay(root, record=None):
@@ -211,11 +238,20 @@ def verify_artifact(artifact, context, root, private):
     verifier = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(verifier)
     manifest = json.loads((root / "release/version.json").read_text())
-    result = verifier.inspect(artifact, manifest)
+    apk_certificate = context["identitySha256"] if artifact.suffix == ".apk" else None
+    build_tools = None
+    if apk_certificate is not None:
+        sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+        demand(bool(sdk))
+        build_tools = pathlib.Path(sdk) / "build-tools/35.0.0"
+        demand(all(os.access(build_tools / tool, os.X_OK) for tool in ("aapt2", "apksigner")))
+    result = verifier.inspect(artifact, manifest, android_certificate=apk_certificate,
+                              android_build_tools=build_tools,
+                              android_tool_env=public_tool_environment() if build_tools is not None else None)
     demand(result["sha256"] == digest(artifact) and result["version"] == context["version"] and result["build"] == context["build"])
     if artifact.suffix == ".ipa":
         verify_ios(artifact, context, private)
-    else:
+    elif artifact.suffix == ".aab":
         verify_android(artifact, context, private)
 
 
@@ -227,9 +263,16 @@ def build_android(root, private, context):
     demand(hashlib.sha256(cert).hexdigest() == context["identitySha256"])
     run(["openssl", "x509", "-inform", "DER", "-checkend", "7200", "-noout"], data=cert)
     env = {**os.environ, "KEEPER_ANDROID_KEYSTORE": str(key), "ENVFILE": str(root / ".env.production")}
-    run([root / "android/gradlew", "-p", root / "android", ":app:bundleProductionRelease", "--no-daemon", "--console=plain"], cwd=root, env=env)
-    artifact = root / "android/app/build/outputs/bundle/productionRelease/app-production-release.aab"
-    demand(artifact.is_file())
+    outputs = root / "android/app/build/outputs"
+    if context["operation"] == "android-apk-signed-build":
+        task = ":app:assembleProductionRelease"
+        artifact = outputs / "apk/production/release/app-production-release.apk"
+        demand(not artifact.exists() and not artifact.is_symlink())
+    else:
+        task = ":app:bundleProductionRelease"
+        artifact = outputs / "bundle/productionRelease/app-production-release.aab"
+    run([root / "android/gradlew", "-p", root / "android", task, "--no-daemon", "--console=plain"], cwd=root, env=env)
+    demand(artifact.is_file() and (artifact.suffix != ".apk" or not artifact.is_symlink()))
     return artifact
 
 
@@ -329,6 +372,10 @@ def execute(context, root, private):
     deadline = datetime.datetime.fromisoformat(context["approvalExpiresAt"].replace("Z", "+00:00"))
     demand(deadline > datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=2))
     signing = context["operation"].endswith("-signed-build")
+    direct_apk = context["operation"] == "android-apk-signed-build"
+    if direct_apk:
+        demand(context["repository"] == os.environ.get("GITHUB_REPOSITORY") == "KeeperCommunity/bitcoin-keeper-private")
+        demand(os.environ.get("KEEPER_DIRECT_APK_CERT_SHA256") == context["identitySha256"])
     env_file = root / ".env.production"
     created_env = False
     try:
@@ -379,7 +426,12 @@ def execute(context, root, private):
                        operationScope="SIGNED_BUILD_OR_INTERNAL_UPLOAD_ONLY",
                        physicalAcceptance="NOT_RUN_NOT_WAIVED", publicReleaseReady=False)
         if signing:
-            copied = output / ("release.ipa" if artifact.suffix == ".ipa" else "release.aab")
+            if direct_apk:
+                filename = f'Bitcoin_Keeper_v{context["version"]}.apk'
+                receipt.update(artifactFilename=filename, pgpVerified=False)
+            else:
+                filename = "release.ipa" if artifact.suffix == ".ipa" else "release.aab"
+            copied = output / filename
             shutil.copyfile(artifact, copied)
             demand(digest(copied) == verified_digest)
         (output / "receipt.json").write_text(json.dumps(receipt, indent=2))

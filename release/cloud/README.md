@@ -15,7 +15,8 @@ The [manual workflow](../../.github/workflows/keeper-protected-release-workers.y
 | Operation | Adapter behavior | Deliberately separate next decision |
 | --- | --- | --- |
 | `ios-signed-build` | Build/export one manually provisioned production IPA with an existing pinned certificate/profile; verify native metadata, app ID/version/build, signature, team/profile/entitlements and certificate. Retain only IPA and signed-build receipt. | TestFlight upload needs its own exact-artifact runtime authorization; human receipt/review is optional. |
-| `android-signed-build` | Build one production AAB using the existing approved upload keystore, with environment-only signing inputs; verify metadata/version/channel and strict JAR signature against the pinned certificate. Retain only AAB and signed-build receipt. | Play internal upload needs its own exact-artifact runtime authorization; human receipt/review is optional. No APK/sideload route is added. |
+| `android-signed-build` | Build one production AAB using the existing approved upload keystore, with environment-only signing inputs; verify metadata/version/channel and strict JAR signature against the pinned certificate. Retain only AAB and signed-build receipt. | Play internal upload needs its own exact-artifact runtime authorization; human receipt/review is optional. |
+| `android-apk-signed-build` | Build the production sideload APK in the private mobile repository, with the protected Android signing certificate and a separate independently reviewed continuity pin. Verify packaged metadata, channel, bundle and APK signature before retaining the APK and receipt. | The receipt leaves PGP verification and publication pending. |
 | `testflight-upload` | Download the exact approved successful canonical signing-run artifact, reject substituted bytes/receipt/provenance, recheck IPA identity/signature, then upload without external distribution or submission. | Physical testing, store-selected build/processing evidence and any further distribution/submission/publication are separate. |
 | `play-internal-upload` | Verify the exact successful canonical signing-run artifact and AAB signature, then upload to **internal draft**, skipping metadata/images/screenshots and automatic review submission. | This is not an approved production rollout or proof of tester delivery. Store-selected build/review and later rollout require their own exact evidence and runtime operation scope. |
 
@@ -38,6 +39,38 @@ The worker's own in-progress authorization/operation checks are excluded only af
 After any optional environment review, the worker repeats those read-only checks **before any operation credentials are referenced**. Dependency setup runs without production credentials and without caches. It then repeats the checks immediately before the step-scoped signing/upload secrets, and again at entry to execution. Uploads repeat live authorization after artifact download. The request/receipt also binds independently approved certificate and production-config SHA256 values, matched against protected environment variables. A received preparation plan cannot authorize execution. Signing and upload are not chained.
 
 Execution authority, and any supplied optional receipt, must remain valid for at least two hours at adapter entry; jobs time out after100minutes. Profiles/certificates also need at least two hours of validity. An expired, revoked, moved or newly failing candidate is rejected by fresh checks. No approval is generated or posted on behalf of the owner.
+
+## Direct APK handoff
+
+The direct APK uses the existing protected Android environment and its signing
+inputs. Its exact certificate must also match the independently established
+sideload certificate in `KEEPER_DIRECT_APK_CERT_SHA256`. The approved environment,
+request and actual signing certificate must all agree. Retention is restricted
+to the verified private repository and uses the existing artifact audience and
+expiry. The Play upload still accepts only the AAB producer's receipt.
+
+The APK receipt records the canonical source, workflow run and attempt, filename,
+Android signature and exact APK digest. The recipient must authenticate the
+artifact and successful run against the private repository, current source
+commit, worker workflow ID and attempt. Match its immutable archive digest, then
+compare the receipt's repository, source, run, attempt and APK digest with the
+approved inputs. The Play upload adapter does not consume this receipt.
+After the existing PGP custodian signs those bytes, verify the historical four
+public assets in approved staging using the retained public keyring and the APK
+digest from the authenticated signing receipt.
+
+```sh
+python3 scripts/release/verify_direct_apk.py \
+  --assets "$RELEASE_ASSETS" --keyring "$KEEPER_RELEASE_PUBLIC_KEYRING" \
+  --manifest release/version.json --apk-sha256 "$APPROVED_APK_SHA256" \
+  --certificate-sha256 "$APPROVED_SIDELOAD_CERT_SHA256"
+```
+
+The verifier authenticates both `SHA256SUM.asc` and `KEEPER_DETACHED_SIGN.sign`
+and checks the standalone `SHA256SUM`. It returns a digest for each of the four
+assets so the publication operator can check the same bytes before upload.
+The verifier has no signing or publishing access. The remote APK build, PGP signing, transfer and publication still require
+their respective approved operations.
 
 ## Exact request and optional owner receipt
 
