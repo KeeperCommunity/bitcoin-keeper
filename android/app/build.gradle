@@ -1,7 +1,28 @@
 apply plugin: "com.android.application"
 apply plugin: "com.facebook.react"
-apply plugin: 'com.google.gms.google-services'
+def assistedTestnetBuild = providers.gradleProperty('keeperAssistedTestnet').orNull == 'true'
+if (assistedTestnetBuild) {
+    if (System.getenv('ENTRY_FILE') != null) {
+        throw new GradleException('The assisted testnet build requires the checked-in JS entry point')
+    }
+    project.ext.defaultEnvFile = 'android/assisted-testnet.env'
+} else {
+    apply plugin: 'com.google.gms.google-services'
+}
 apply from: project(':react-native-config').projectDir.getPath() + "/dotenv.gradle"
+if (assistedTestnetBuild && project.ext.env != [
+    KEEPER_ASSISTED_TESTNET: 'true',
+    ENVIRONMENT: 'ASSISTED_TESTNET',
+    RELAY: 'http://127.0.0.1:1/',
+    SIGNING_SERVER_TESTNET: 'http://127.0.0.1:1/',
+    SIGNING_SERVER_MAINNET: 'http://127.0.0.1:1/',
+    CHANNEL_URL: 'http://127.0.0.1:1/',
+    HEXA_ID_TESTNET: 'keeper-assisted-testnet-disabled',
+    HEXA_ID_MAINNET: 'keeper-assisted-testnet-disabled',
+    ENC_KEY_STORAGE_IDENTIFIER: 'KEEPER-ASSISTED-TESTNET-KEY',
+]) {
+    throw new GradleException('The assisted testnet build requires its isolated environment')
+}
 // react-native-config embeds every selected env key, even when JavaScript does not use it.
 // Check the resolved env map so direct Gradle builds cannot package retired credentials.
 def retiredCredentialKeys = ['GASFREE_API_KEY', 'GASFREE_API_SECRET',
@@ -16,6 +37,11 @@ apply plugin: 'kotlin-android'
  * By default you don't need to apply any configuration, just uncomment the lines you need.
  */
 react {
+    if (assistedTestnetBuild) {
+        // Always bundle the isolated trial's JavaScript, including for its debug tooling variant.
+        debuggableVariants = []
+        entryFile = file('../../index.js')
+    }
     /* Folders */
     //   The root of your project, i.e. where "package.json" lives. Default is '../..'
     // root = file("../../")
@@ -103,6 +129,7 @@ android {
     namespace "io.hexawallet.keeper"
     defaultConfig {
         applicationId "io.hexawallet.keeper"
+        buildConfigField "boolean", "IS_ASSISTED_TESTNET", "false"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 628
@@ -138,6 +165,9 @@ android {
     buildTypes {
         debug {
             signingConfig signingConfigs.debug
+            if (assistedTestnetBuild) {
+                debuggable false
+            }
         }
         release {
             // Caution! In production, you need to generate your own keystore file.
@@ -161,9 +191,25 @@ android {
             targetSdkVersion rootProject.ext.targetSdkVersion
             resValue "string", "build_config_package", "io.hexawallet.keeper"
         }
+        if (assistedTestnetBuild) {
+            assistedTestnet {
+                applicationId "io.hexawallet.keeper.assistedtestnet"
+                buildConfigField "boolean", "IS_ASSISTED_TESTNET", "true"
+                resValue "string", "build_config_package", "io.hexawallet.keeper"
+            }
+        }
     }
 }
 
+if (assistedTestnetBuild) {
+    // Suppress both ordinary app flavors and all release builds under the trial environment.
+    androidComponents {
+        beforeVariants(selector().all()) { variant ->
+            variant.enable = variant.buildType == 'debug' &&
+                variant.productFlavors.any { it.first == 'default' && it.second == 'assistedTestnet' }
+        }
+    }
+}
 
     repositories{
         mavenLocal()

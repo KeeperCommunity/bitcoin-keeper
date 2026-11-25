@@ -14,6 +14,7 @@ import com.facebook.soloader.SoLoader
 import android.content.Context
 import com.facebook.react.ReactInstanceManager
 import com.hexa_keeper.CloudBackupPackage
+import com.hexa_keeper.KeeperAssistedTestnetMobileKeyPackage
 import com.hexa_keeper.KeepScreenAwakePackage
 import com.margelo.nitro.iap.NitroIapPackage
 import android.content.BroadcastReceiver;
@@ -29,14 +30,19 @@ class MainApplication : Application(),  ReactApplication {
             PackageList(this).packages.apply {
               // Packages that cannot be autolinked yet can be added manually here, for example:
               add(KeepScreenAwakePackage())
-              add(CloudBackupPackage())
+              if (BuildConfig.IS_ASSISTED_TESTNET) {
+                add(KeeperAssistedTestnetMobileKeyPackage())
+              } else {
+                add(CloudBackupPackage())
+              }
               // CLI 15 misses IAP's Java BaseReactPackage; Gradle already links it.
               if (none { it is NitroIapPackage }) add(NitroIapPackage())
             }
 
         override fun getJSMainModuleName(): String = "index"
 
-        override fun getUseDeveloperSupport(): Boolean = BuildConfig.DEBUG
+        override fun getUseDeveloperSupport(): Boolean =
+          BuildConfig.DEBUG && !BuildConfig.IS_ASSISTED_TESTNET
 
         override val isNewArchEnabled: Boolean = BuildConfig.IS_NEW_ARCHITECTURE_ENABLED
         

@@ -3,18 +3,32 @@
 #import <React/RCTLinkingManager.h>
 #import <React/RCTBundleURLProvider.h>
 #import <ReactAppDependencyProvider/RCTAppDependencyProvider.h>
+
+#if defined(KEEPER_ASSISTED_TESTNET) && KEEPER_ASSISTED_TESTNET
+#import "ReactNativeConfig.h"
+#else
 #import <Firebase.h>
+#endif
 
 @implementation AppDelegate
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions
 {
+#if defined(KEEPER_ASSISTED_TESTNET) && KEEPER_ASSISTED_TESTNET
+  // Refuse to start from a stale ordinary React Native config in the trial bundle.
+  if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"io.hexawallet.keeper.assistedtestnet"] ||
+      ![[ReactNativeConfig envFor:@"KEEPER_ASSISTED_TESTNET"] isEqualToString:@"true"] ||
+      ![[ReactNativeConfig envFor:@"ENVIRONMENT"] isEqualToString:@"ASSISTED_TESTNET"]) {
+    return NO;
+  }
+#endif
   self.dependencyProvider = [RCTAppDependencyProvider new];
   self.moduleName = @"hexa_keeper";
   // You can add your custom initial props in the dictionary below.
   // They will be passed down to the ViewController used by React Native.
   self.initialProps = @{};
 
+#if !defined(KEEPER_ASSISTED_TESTNET) || !KEEPER_ASSISTED_TESTNET
   if (![[NSUserDefaults standardUserDefaults] objectForKey:@"FirstRun"]) {
     // Delete values from keychain here
     NSArray *secItemClasses = @[(__bridge id)kSecClassGenericPassword,
@@ -30,6 +44,7 @@
     [[NSUserDefaults standardUserDefaults] synchronize];
   }
   [FIRApp configure];
+#endif
 
   return [super application:application didFinishLaunchingWithOptions:launchOptions];
 }
