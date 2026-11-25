@@ -18,6 +18,12 @@ static BOOL IsAssistedTestnetBundle(void)
 
 RCT_EXPORT_MODULE(KeeperAssistedTestnetMobileKey);
 
+- (NSDictionary *)constantsToExport
+{
+  id digest = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"KeeperAssistedProvisionSHA256"];
+  return @{ @"provisionSha256": IsAssistedTestnetBundle() && [digest isKindOfClass:[NSString class]] ? digest : @"" };
+}
+
 + (BOOL)requiresMainQueueSetup
 {
   return NO;

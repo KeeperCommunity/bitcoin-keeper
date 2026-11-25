@@ -10,6 +10,7 @@ import {
 import {
   createAssistedTestnetService,
   type AssistedTestnetRequestAuthority,
+  type AssistedTestnetReopenInput,
 } from './testnetService';
 import { captureTrialContext, recheckTrialEligibility } from './trialEligibility';
 
@@ -77,11 +78,34 @@ export function createAssistedTestnetEnrollment({
     }
 
     return Object.freeze({
+      scope: issued.scope,
       signer: issued.signer,
       authenticator: issued.authenticator,
+      async confirmAuthenticator(code: string) {
+        requireCurrent();
+        await issued.confirm(code);
+        requireCurrent();
+      },
       verifyAndSave,
     });
   }
 
-  return Object.freeze({ issue });
+  async function resume(input: AssistedTestnetReopenInput) {
+    const captured = captureTrialContext(getTrialContext());
+    const check = () => {
+      if (!recheckTrialEligibility(captured, captureTrialContext(getTrialContext())).eligible)
+        throw new Error('Assisted testnet resume context changed');
+    };
+    check();
+    await drafts.load(input);
+    check();
+    const reopened = await service.reopenServerKey(input);
+    check();
+    await reopened.enroll(input.verificationToken);
+    check();
+    const publicDraft = await drafts.save(input);
+    check();
+    return Object.freeze({ publicDraft, enrollmentVerified: true as const });
+  }
+  return Object.freeze({ issue, resume });
 }

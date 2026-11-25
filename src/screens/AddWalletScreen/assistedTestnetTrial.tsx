@@ -32,6 +32,7 @@ export type AssistedTestnetTrialRuntime = {
   subscribe(onChange: () => void): () => void;
   /** This reviewed component owns setup and checks isCurrent before applying async results. */
   Setup: ComponentType<AssistedTestnetSetupProps>;
+  Tools?: ComponentType;
 };
 
 const TrialRuntime = createContext<AssistedTestnetTrialRuntime | null>(null);
@@ -137,5 +138,9 @@ export function useAssistedTestnetTrial(freshWalletCreation: boolean) {
       />
     ) : null;
 
-  return { canOpen: candidate !== null, open, setup };
+  const tools =
+    runtime?.Tools && freshWalletCreation && accountId && network === NetworkType.TESTNET ? (
+      <runtime.Tools key={accountId} />
+    ) : null;
+  return { canOpen: candidate !== null, open, setup, tools };
 }

@@ -130,6 +130,7 @@ android {
     defaultConfig {
         applicationId "io.hexawallet.keeper"
         buildConfigField "boolean", "IS_ASSISTED_TESTNET", "false"
+        buildConfigField "String", "KEEPER_ASSISTED_PROVISION_SHA256", '""'
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 628
@@ -195,6 +196,11 @@ android {
             assistedTestnet {
                 applicationId "io.hexawallet.keeper.assistedtestnet"
                 buildConfigField "boolean", "IS_ASSISTED_TESTNET", "true"
+                def provisionHash = providers.gradleProperty('keeperAssistedProvisionSha256').orElse('').get()
+                if (provisionHash && !(provisionHash ==~ /[0-9a-f]{64}/)) {
+                    throw new GradleException('Invalid Assisted testnet provisioning digest')
+                }
+                buildConfigField "String", "KEEPER_ASSISTED_PROVISION_SHA256", '"' + provisionHash + '"'
                 resValue "string", "build_config_package", "io.hexawallet.keeper"
             }
         }

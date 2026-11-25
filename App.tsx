@@ -1,4 +1,4 @@
-import { LogBox, Platform } from 'react-native';
+import { LogBox, NativeModules, Platform } from 'react-native';
 import React, { ReactElement, useEffect } from 'react';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { StatusBar } from '@gluestack-ui/themed-native-base';
@@ -37,6 +37,12 @@ function AndroidProvider({ children }: { children: ReactElement }) {
   );
 }
 
+// The trial bridge is registered only by the isolated native flavor. Ordinary builds
+// keep the normal navigator and never initialize trial service, hardware or storage.
+const TrialDeviceProvider = NativeModules.KeeperAssistedTestnetMobileKey
+  ? require('src/screens/AddWalletScreen/AssistedTestnetSetup').default
+  : React.Fragment;
+
 function App() {
   observeStartupBoundary('APP_RENDERED');
   useEffect(() => {
@@ -59,7 +65,9 @@ function App() {
               <AppContextProvider>
                 <TorContextProvider>
                   <AndroidProvider>
-                    <Navigator />
+                    <TrialDeviceProvider>
+                      <Navigator />
+                    </TrialDeviceProvider>
                   </AndroidProvider>
                 </TorContextProvider>
               </AppContextProvider>

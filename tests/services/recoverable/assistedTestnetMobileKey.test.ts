@@ -3,7 +3,17 @@ import * as bitcoin from 'bitcoinjs-lib';
 import { Buffer } from 'buffer';
 import { createHash, randomBytes } from 'crypto';
 import { NativeModules } from 'react-native';
-import { TESTNET4_GENESIS_HASH } from 'src/services/assistedMultisig/trialEligibility';
+import { restoreDeviceBackup } from 'src/services/assistedMultisig/deviceRecovery';
+import { selectTrialDocument } from 'src/services/assistedMultisig/deviceDocuments';
+import { recoveryCredentialId } from 'src/services/assistedMultisig/deviceProvision';
+jest.mock('src/services/assistedMultisig/deviceDocuments', () => ({
+  selectTrialDocument: jest.fn(),
+}));
+import {
+  R6_TESTNET_TRIAL_CAPABILITY,
+  type TrialContext,
+  TESTNET4_GENESIS_HASH,
+} from 'src/services/assistedMultisig/trialEligibility';
 import { NetworkType, SignerType } from 'src/services/wallets/enums';
 import ecc from 'src/services/wallets/operations/taproot-utils/noble_ecc';
 import { createAssistedTestnetMobileKey } from 'src/services/wallets/recoverable/assistedTestnetMobileKey';
@@ -587,3 +597,78 @@ describe('Assisted testnet Mobile Key', () => {
     expect(device.native.bridge.prepareSeedBase64).not.toHaveBeenCalled();
   });
 });
+
+test.each([false, true])(
+  'the device recovery file workflow authenticates owner-held bytes and restores without a service (bound issuance scope %s)',
+  async (bindScope) => {
+    const wallet = await preparedWallet();
+    const hex = Buffer.from(wallet.backup.recoverySecret).toString('hex');
+    const issuanceScope = bindScope
+      ? {
+          accountId: wallet.device.session.accountId,
+          nativeAppId: wallet.device.session.nativeAppId,
+          genesisHash: TESTNET4_GENESIS_HASH,
+          serviceOrigin: 'http://127.0.0.1:9876',
+        }
+      : undefined;
+    const credentialId = recoveryCredentialId(hex, issuanceScope);
+    await wallet.device.service.backup({ ...wallet.backup, credentialId }, wallet.transport);
+    const [backupId, encrypted] = wallet.transport.writeIfAbsent.mock.calls[0];
+    const fresh = trialDevice({
+      sessionId: 'fresh-device-session',
+      reviewedDescriptor: wallet.descriptor,
+    });
+    const scope = fresh.session;
+    const c: TrialContext = {
+      freshWalletCreation: true,
+      entry: 'add-new-wallet-chooser',
+      capability: R6_TESTNET_TRIAL_CAPABILITY,
+      securityReviewApproved: true,
+      runtime: 'normal-testnet-trial',
+      nativeAppId: scope.nativeAppId,
+      approvedTrialAppId: scope.nativeAppId,
+      serviceEnvironment: 'test',
+      serviceOrigin: 'http://127.0.0.1:9876',
+      approvedTestServiceOrigin: 'http://127.0.0.1:9876',
+      allowLoopbackService: true,
+      activeNetwork: NetworkType.TESTNET,
+      chain: { genesisHash: TESTNET4_GENESIS_HASH, verified: true },
+      account: { id: scope.accountId, network: NetworkType.TESTNET, disposable: true },
+      session: { id: scope.sessionId, accountId: scope.accountId, network: NetworkType.TESTNET },
+    };
+    const file = {
+      format: 'keeper-assisted-testnet-recovery-v1',
+      issuanceScope,
+      accountId: scope.accountId,
+      descriptor: wallet.descriptor,
+      policy: wallet.policy,
+      backupId,
+      credentialId,
+      encrypted,
+    };
+    (selectTrialDocument as jest.Mock).mockResolvedValue(JSON.stringify(file));
+    await expect(
+      restoreDeviceBackup(() => c, wallet.descriptor + 'changed', hex)
+    ).rejects.toThrow();
+    (selectTrialDocument as jest.Mock).mockResolvedValue(
+      JSON.stringify({ ...file, encrypted: encrypted + 'changed' })
+    );
+    await expect(restoreDeviceBackup(() => c, wallet.descriptor, hex)).rejects.toThrow();
+    if (issuanceScope) {
+      (selectTrialDocument as jest.Mock).mockResolvedValue(
+        JSON.stringify({
+          ...file,
+          issuanceScope: { ...issuanceScope, serviceOrigin: 'http://127.0.0.1:8888' },
+        })
+      );
+      await expect(restoreDeviceBackup(() => c, wallet.descriptor, hex)).rejects.toThrow();
+    }
+    expect(fresh.native.bridge.restoreSeedBase64).not.toHaveBeenCalled();
+    (selectTrialDocument as jest.Mock).mockResolvedValue(JSON.stringify(file));
+    expect(await restoreDeviceBackup(() => c, wallet.descriptor, hex)).toBe(
+      wallet.mobile.masterFingerprint
+    );
+    expect(fresh.native.identities()).toEqual(wallet.device.native.identities());
+    expect(fresh.native.generations).toBe(0);
+  }
+);

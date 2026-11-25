@@ -48,7 +48,7 @@ if [[ ${1:-} == '--android-bridge-typecheck' ]]; then
   unzip -p "$react" classes.jar > "$check_dir/react-android.jar"
   cat > "$check_dir/BuildConfig.kt" <<'KOTLIN'
 package io.hexawallet.keeper
-object BuildConfig { const val IS_ASSISTED_TESTNET = true }
+object BuildConfig { const val IS_ASSISTED_TESTNET = true; const val KEEPER_ASSISTED_PROVISION_SHA256 = "" }
 KOTLIN
   compile -classpath "$stdlib:$annotations:$sdk/platforms/android-36/android.jar:$check_dir/react-android.jar" \
     -d "$check_dir/bridge.jar" \

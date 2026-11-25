@@ -363,6 +363,14 @@ export default class ElectrumClient {
     if (ELECTRUM_CLIENT.electrumClient?.close) ELECTRUM_CLIENT.electrumClient.close();
   }
 
+  public static async readTestnetGenesisHeader(): Promise<string> {
+    const generation = connectionGeneration;
+    ElectrumClient.assertConnectionGeneration(generation, NetworkType.TESTNET);
+    const header = await ELECTRUM_CLIENT.electrumClient.request('blockchain.block.header', [0]);
+    ElectrumClient.assertConnectionGeneration(generation, NetworkType.TESTNET);
+    return header;
+  }
+
   public static async serverFeatures() {
     ElectrumClient.checkConnection();
     const generation = connectionGeneration;

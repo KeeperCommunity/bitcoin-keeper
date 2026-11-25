@@ -66,6 +66,8 @@
 	</array>
 	<key>UIViewControllerBasedStatusBarAppearance</key>
 	<false/>
+	<key>KeeperAssistedProvisionSHA256</key>
+	<string>$(KEEPER_ASSISTED_PROVISION_SHA256)</string>
 	<key>KeeperAssistedTestnet</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>

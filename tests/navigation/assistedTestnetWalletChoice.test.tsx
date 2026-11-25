@@ -5,6 +5,20 @@ import { Provider } from 'react-redux';
 import { createStore } from 'redux';
 import { LocalizationContext } from 'src/context/Localization/LocContext';
 import en from 'src/context/Localization/language/en.json';
+import AssistedDeviceProvider from 'src/screens/AddWalletScreen/AssistedTestnetSetup';
+import { createTrialDeviceAuthority } from 'src/services/assistedMultisig/deviceAuthority';
+jest.mock('src/services/assistedMultisig/deviceAuthority', () => ({
+  createTrialDeviceAuthority: jest.fn(),
+}));
+jest.mock('src/services/assistedMultisig/deviceSetup', () => ({
+  createDeviceSetup: () => ({ reopenLocalPending: () => null }),
+}));
+jest.mock('src/services/assistedMultisig/deviceRecovery', () => ({
+  restoreDeviceBackup: jest.fn(),
+}));
+jest.mock('src/services/assistedMultisig/deviceDocuments', () => ({
+  selectTrialDocument: jest.fn(),
+}));
 import AddNewWallet from 'src/screens/AddWalletScreen/AddNewWallet';
 import {
   AssistedTestnetTrialProvider,
@@ -102,11 +116,13 @@ function trialRuntime(initialContext: TrialContext | null) {
 
 function renderChooser({
   runtime = null,
+  useDeviceProvider = false,
   actualNetwork = network,
   accountId = fallbackAccountId,
   params = undefined,
 }: {
   runtime?: AssistedTestnetTrialRuntime | null;
+  useDeviceProvider?: boolean;
   actualNetwork?: NetworkType;
   accountId?: string;
   params?: { vaultId?: string; isAddInheritanceKeyFromParams?: boolean };
@@ -126,7 +142,9 @@ function renderChooser({
     return (
       <Provider store={store}>
         <LocalizationContext.Provider value={{ translations: en } as never}>
-          {providedRuntime ? (
+          {useDeviceProvider ? (
+            <AssistedDeviceProvider>{chooser}</AssistedDeviceProvider>
+          ) : providedRuntime ? (
             <AssistedTestnetTrialProvider value={providedRuntime}>
               {chooser}
             </AssistedTestnetTrialProvider>
@@ -280,4 +298,29 @@ describe('normal Add Wallet Assisted Multisig trial', () => {
     expect(replacement.setup).not.toHaveBeenCalled();
     expect(screen.getByTestId(option)).toBeTruthy();
   });
+});
+
+it('mounts the concrete Assisted setup through the normal chooser with release-mode JavaScript', () => {
+  const flags = globalThis as typeof globalThis & { __DEV__: boolean };
+  const initial = flags.__DEV__;
+  flags.__DEV__ = false;
+  try {
+    const context = authorizedContext({
+      nativeAppId: 'io.hexawallet.keeper.assistedtestnet',
+      approvedTrialAppId: 'io.hexawallet.keeper.assistedtestnet',
+    });
+    (createTrialDeviceAuthority as jest.Mock).mockReturnValue({
+      getTrialContext: () => context,
+      getRecoveryContext: () => context,
+      subscribe: () => () => {},
+      start: () => () => {},
+      canProvision: () => true,
+      requestAuthority: {},
+    });
+    const view = renderChooser({ useDeviceProvider: true });
+    fireEvent.press(view.getByTestId(option));
+    expect(view.getByText('Prepare Mobile Key', { exact: false })).toBeTruthy();
+  } finally {
+    flags.__DEV__ = initial;
+  }
 });

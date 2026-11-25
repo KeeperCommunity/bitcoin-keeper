@@ -29,6 +29,8 @@ class KeeperAssistedTestnetMobileKeyModule(
     private val context: ReactApplicationContext
 ) : ReactContextBaseJavaModule(context) {
     override fun getName() = "KeeperAssistedTestnetMobileKey"
+    override fun getConstants(): Map<String, Any> =
+        mapOf("provisionSha256" to BuildConfig.KEEPER_ASSISTED_PROVISION_SHA256)
 
     @ReactMethod
     fun prepareSeedBase64(scope: String, promise: Promise) =

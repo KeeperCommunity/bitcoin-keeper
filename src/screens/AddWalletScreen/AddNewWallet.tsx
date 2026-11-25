@@ -187,6 +187,7 @@ function AddNewWallet({ navigation, route }) {
             active={selectedWalletType === option.id}
           />
         ))}
+        {assistedTrial.tools}
         {assistedTrial.canOpen && (
           <OptionItem
             option={{
