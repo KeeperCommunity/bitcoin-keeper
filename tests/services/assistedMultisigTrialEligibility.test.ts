@@ -77,6 +77,22 @@ describe('R6 Assisted Multisig trial eligibility', () => {
     }
   });
 
+  it('rejects credentials, escapes, and suffixes before relying on URL normalization', () => {
+    for (const origin of [
+      'https://@assisted-test.example.test',
+      'https://assisted-test.example.test?other',
+      'https://assisted-test.example.test#other',
+      'https://assisted-test.example.test\\other',
+      'https://assisted-test.example.test:99999',
+    ]) {
+      expect(
+        decideTrialEligibility(
+          eligibleContext({ serviceOrigin: origin, approvedTestServiceOrigin: origin })
+        ).reasons
+      ).toContain('invalid-test-service-origin');
+    }
+  });
+
   it('rejects the wrong active network, account, or session', () => {
     expect(
       decideTrialEligibility(eligibleContext({ activeNetwork: NetworkType.MAINNET })).reasons

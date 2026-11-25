@@ -46,6 +46,11 @@ const isApprovedOrigin = ({
   allowLoopbackService,
 }: TrialContext): boolean => {
   if (!origin || !approvedOrigin || origin !== approvedOrigin) return false;
+  // React Native and Node do not normalize every authority in the same way.
+  const canonical = /^https?:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)*)(?::([1-9][0-9]{0,4}))?$/.exec(
+    origin
+  );
+  if (!canonical || (canonical[2] && Number(canonical[2]) > 65535)) return false;
 
   try {
     const parsed = new URL(origin);
