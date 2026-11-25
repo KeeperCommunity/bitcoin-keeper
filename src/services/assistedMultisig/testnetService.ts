@@ -28,6 +28,7 @@ const maxBodyBytes = 100 * 1024;
 type AssistedRoute =
   | '/v3/setupSigner'
   | '/v3/validateSingerSetup'
+  | '/v3/fetchSignerSetup'
   | '/v3/enrollAssistedWallet'
   | '/v3/signTransaction';
 
@@ -54,10 +55,25 @@ interface SpendingRestrictions {
   timeWindow: number | null;
 }
 
-interface EnrollmentInput {
+interface ReviewedWalletInput {
   policy: RecoverablePolicyDraftInput;
   reviewedDescriptor: string;
+}
+
+interface EnrollmentInput extends ReviewedWalletInput {
   verificationToken: string;
+}
+
+export type AssistedTestnetServerKeyScope = Readonly<{
+  accountId: string;
+  nativeAppId: string;
+  genesisHash: string;
+  serviceOrigin: string;
+}>;
+
+export interface AssistedTestnetReopenInput extends EnrollmentInput {
+  /** The issuance scope from the authenticated original setup, across app sessions. */
+  scope: AssistedTestnetServerKeyScope;
 }
 
 interface CoSignInput {
@@ -81,17 +97,18 @@ function requireTotp(value: string): void {
   }
 }
 
-function readSetup(response: Record<string, unknown>) {
-  if (response.setupSuccessful !== true)
-    throw new Error('Assisted testnet setup was not confirmed');
-  const { id, isBIP85, bhXpub, masterFingerprint, derivationPath, verification } = asRecord(
-    response.setupData
-  );
+function readPublicServerKey({
+  id,
+  isBIP85,
+  xpub,
+  masterFingerprint,
+  derivationPath,
+}: Record<string, unknown>): RecoverableServerSigner {
   if (
     isBIP85 !== true ||
     typeof id !== 'string' ||
-    typeof bhXpub !== 'string' ||
-    !/^tpub[1-9A-HJ-NP-Za-km-z]{107}$/.test(bhXpub) ||
+    typeof xpub !== 'string' ||
+    !/^tpub[1-9A-HJ-NP-Za-km-z]{107}$/.test(xpub) ||
     typeof masterFingerprint !== 'string' ||
     !/^[0-9a-f]{8}$/i.test(masterFingerprint) ||
     derivationPath !== "m/48'/1'/0'/2'"
@@ -99,7 +116,7 @@ function readSetup(response: Record<string, unknown>) {
     throw new Error('Invalid Assisted testnet Server Key metadata');
   }
   try {
-    const key = bip32.fromBase58(bhXpub, network);
+    const key = bip32.fromBase58(xpub, network);
     if (
       key.depth !== 4 ||
       key.index !== 0x80000002 ||
@@ -110,6 +127,29 @@ function readSetup(response: Record<string, unknown>) {
   } catch {
     throw new Error('Invalid Assisted testnet Server Key metadata');
   }
+  return Object.freeze({
+    role: 'server',
+    signerType: SignerType.POLICY_SERVER,
+    xpub,
+    masterFingerprint: masterFingerprint.toUpperCase(),
+    derivationPath,
+    origin: Object.freeze({ kind: 'keeper-server-key', sourceId: id }),
+  });
+}
+
+function readSetup(response: Record<string, unknown>) {
+  if (response.setupSuccessful !== true)
+    throw new Error('Assisted testnet setup was not confirmed');
+  const { id, isBIP85, bhXpub, masterFingerprint, derivationPath, verification } = asRecord(
+    response.setupData
+  );
+  const signer = readPublicServerKey({
+    id,
+    isBIP85,
+    xpub: bhXpub,
+    masterFingerprint,
+    derivationPath,
+  });
   const { method, verifier } = asRecord(verification);
   if (
     method !== VerificationType.TWO_FA ||
@@ -118,15 +158,46 @@ function readSetup(response: Record<string, unknown>) {
   ) {
     throw new Error('Invalid Assisted testnet authenticator setup');
   }
-  const signer: RecoverableServerSigner = Object.freeze({
-    role: 'server',
-    signerType: SignerType.POLICY_SERVER,
-    xpub: bhXpub,
-    masterFingerprint: masterFingerprint.toUpperCase(),
-    derivationPath,
-    origin: Object.freeze({ kind: 'keeper-server-key', sourceId: id }),
-  });
   return { signer, authenticator: Object.freeze({ method, verifier }) };
+}
+
+function serverKeyScope(context: TrialContext): AssistedTestnetServerKeyScope {
+  return Object.freeze({
+    accountId: context.account.id,
+    nativeAppId: context.nativeAppId,
+    genesisHash: context.chain.genesisHash,
+    serviceOrigin: context.serviceOrigin,
+  });
+}
+
+function isSameServerKey(a: RecoverableServerSigner, b: RecoverableServerSigner): boolean {
+  return (
+    a.origin.sourceId === b.origin.sourceId &&
+    a.xpub === b.xpub &&
+    a.masterFingerprint === b.masterFingerprint &&
+    a.derivationPath === b.derivationPath
+  );
+}
+
+function reviewWallet({ policy, reviewedDescriptor }: ReviewedWalletInput) {
+  const review = buildRecoverablePolicyReview(policy);
+  const [mobile, hardware, server] = review.base.signers;
+  if (review.inheritance !== null || mobile.origin.kind !== 'device-generated') {
+    throw new Error(
+      'Assisted testnet enrollment requires a plain device-generated Mobile Key policy'
+    );
+  }
+  const enrolledPolicy: RecoverablePolicyDraftInput = {
+    version: review.version,
+    network: NetworkType.TESTNET,
+    mobile,
+    hardware,
+    server,
+  };
+  const { descriptor } = deriveRecoverableTestnetScriptVector(enrolledPolicy, false, 0);
+  if (reviewedDescriptor !== descriptor)
+    throw new Error('Reviewed Assisted testnet policy changed');
+  return { enrolledPolicy, descriptor };
 }
 
 /** The isolated candidate has no default transport or runtime registration. */
@@ -162,56 +233,13 @@ export function createAssistedTestnetService(authority: AssistedTestnetRequestAu
     return asRecord(response.body);
   }
 
-  async function issueServerKey(restrictions: SpendingRestrictions) {
-    const context = captureTrialContext(getTrialContext());
-    if (!decideTrialEligibility(context).eligible)
-      throw new Error('Assisted testnet is unavailable');
-    const { none, maxTransactionAmount, timeWindow } = restrictions;
-    if (
-      typeof none !== 'boolean' ||
-      [maxTransactionAmount, timeWindow].some(
-        (value) => value !== null && (!Number.isSafeInteger(value) || value < 0)
-      )
+  function bindEnrollment(context: TrialContext) {
+    return async function enroll(
+      { enrolledPolicy, descriptor }: ReturnType<typeof reviewWallet>,
+      verificationToken: string
     ) {
-      throw new Error('Invalid Assisted testnet spending restrictions');
-    }
-    const { signer, authenticator } = readSetup(
-      await post(context, '/v3/setupSigner', {
-        assistedTestnet: true,
-        policy: {
-          verification: { method: VerificationType.TWO_FA },
-          restrictions: { none, maxTransactionAmount, timeWindow },
-          signingDelay: null,
-        },
-      })
-    );
-    const id = signer.origin.sourceId;
-
-    async function enroll(input: EnrollmentInput) {
-      const { policy, reviewedDescriptor, verificationToken } = input;
       requireTotp(verificationToken);
-      const review = buildRecoverablePolicyReview(policy);
-      const [mobile, hardware, server] = review.base.signers;
-      if (
-        review.inheritance !== null ||
-        mobile.origin.kind !== 'device-generated' ||
-        server.origin.sourceId !== id ||
-        server.xpub !== signer.xpub ||
-        server.masterFingerprint !== signer.masterFingerprint ||
-        server.derivationPath !== signer.derivationPath
-      ) {
-        throw new Error('Assisted testnet policy must contain this issued Server Key');
-      }
-      const enrolledPolicy: RecoverablePolicyDraftInput = {
-        version: review.version,
-        network: NetworkType.TESTNET,
-        mobile,
-        hardware,
-        server,
-      };
-      const { descriptor } = deriveRecoverableTestnetScriptVector(enrolledPolicy, false, 0);
-      if (reviewedDescriptor !== descriptor)
-        throw new Error('Reviewed Assisted testnet policy changed');
+      const id = enrolledPolicy.server.origin.sourceId;
       const enrollment = await post(context, '/v3/enrollAssistedWallet', {
         id,
         verificationToken,
@@ -350,18 +378,104 @@ export function createAssistedTestnetService(authority: AssistedTestnetRequestAu
       }
 
       return Object.freeze({ descriptor, coSign });
-    }
-
-    async function confirm(verificationToken: string) {
-      requireTotp(verificationToken);
-      const response = await post(context, '/v3/validateSingerSetup', { id, verificationToken });
-      if (response.valid !== true)
-        throw new Error('Assisted testnet authenticator was not confirmed');
-      return Object.freeze({ enroll });
-    }
-
-    return Object.freeze({ signer, authenticator, confirm });
+    };
   }
 
-  return Object.freeze({ issueServerKey });
+  async function issueServerKey(restrictions: SpendingRestrictions) {
+    const context = captureTrialContext(getTrialContext());
+    if (!decideTrialEligibility(context).eligible)
+      throw new Error('Assisted testnet is unavailable');
+    const { none, maxTransactionAmount, timeWindow } = restrictions;
+    if (
+      typeof none !== 'boolean' ||
+      [maxTransactionAmount, timeWindow].some(
+        (value) => value !== null && (!Number.isSafeInteger(value) || value < 0)
+      )
+    ) {
+      throw new Error('Invalid Assisted testnet spending restrictions');
+    }
+    const { signer, authenticator } = readSetup(
+      await post(context, '/v3/setupSigner', {
+        assistedTestnet: true,
+        policy: {
+          verification: { method: VerificationType.TWO_FA },
+          restrictions: { none, maxTransactionAmount, timeWindow },
+          signingDelay: null,
+        },
+      })
+    );
+    const enroll = bindEnrollment(context);
+    async function confirm(verificationToken: string) {
+      requireTotp(verificationToken);
+      const response = await post(context, '/v3/validateSingerSetup', {
+        id: signer.origin.sourceId,
+        verificationToken,
+      });
+      if (response.valid !== true)
+        throw new Error('Assisted testnet authenticator was not confirmed');
+      return Object.freeze({
+        async enroll(input: EnrollmentInput) {
+          const { verificationToken: currentCode } = input;
+          requireTotp(currentCode);
+          const reviewed = reviewWallet(input);
+          if (!isSameServerKey(signer, reviewed.enrolledPolicy.server)) {
+            throw new Error('Assisted testnet policy must contain this issued Server Key');
+          }
+          return enroll(reviewed, currentCode);
+        },
+      });
+    }
+
+    return Object.freeze({ scope: serverKeyScope(context), signer, authenticator, confirm });
+  }
+
+  async function reopenServerKey(input: AssistedTestnetReopenInput) {
+    const context = captureTrialContext(getTrialContext());
+    if (!decideTrialEligibility(context).eligible)
+      throw new Error('Assisted testnet is unavailable');
+    const scope = serverKeyScope(context);
+    const { scope: original, verificationToken } = input;
+    if (
+      !original ||
+      original.accountId !== scope.accountId ||
+      original.nativeAppId !== scope.nativeAppId ||
+      original.genesisHash !== scope.genesisHash ||
+      original.serviceOrigin !== scope.serviceOrigin
+    ) {
+      throw new Error('Assisted testnet Server Key belongs to a different setup scope');
+    }
+    requireTotp(verificationToken);
+    const reviewed = reviewWallet(input);
+    const expected = reviewed.enrolledPolicy.server;
+    const signer = readPublicServerKey({
+      id: expected.origin.sourceId,
+      isBIP85: true,
+      xpub: expected.xpub,
+      masterFingerprint: expected.masterFingerprint,
+      derivationPath: expected.derivationPath,
+    });
+    const response = await post(context, '/v3/fetchSignerSetup', {
+      id: signer.origin.sourceId,
+      verificationToken,
+    });
+    if (response.valid !== true || response.linkedViaSecondary !== false) {
+      throw new Error('Assisted testnet reopen requires the original primary authenticator');
+    }
+    const { method, verifier } = asRecord(asRecord(response.policy).verification);
+    if (method !== VerificationType.TWO_FA || verifier !== null) {
+      throw new Error('Invalid Assisted testnet reopen authenticator metadata');
+    }
+    if (!isSameServerKey(signer, readPublicServerKey(response))) {
+      throw new Error('Assisted testnet reopened Server Key differs from the reviewed key');
+    }
+    const enroll = bindEnrollment(context);
+    return Object.freeze({
+      scope,
+      signer,
+      descriptor: reviewed.descriptor,
+      enroll: (currentCode: string) => enroll(reviewed, currentCode),
+    });
+  }
+
+  return Object.freeze({ issueServerKey, reopenServerKey });
 }

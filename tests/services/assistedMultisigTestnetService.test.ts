@@ -157,6 +157,16 @@ function fixture() {
   const replies: Record<string, unknown> = {
     '/v3/setupSigner': { setupSuccessful: true, setupData },
     '/v3/validateSingerSetup': { valid: true },
+    '/v3/fetchSignerSetup': {
+      valid: true,
+      id: setupData.id,
+      isBIP85: setupData.isBIP85,
+      xpub: setupData.bhXpub,
+      masterFingerprint: setupData.masterFingerprint,
+      derivationPath: setupData.derivationPath,
+      linkedViaSecondary: false,
+      policy: { verification: { method: 'TWO_FA', verifier: null } },
+    },
     '/v3/enrollAssistedWallet': { enrolled: true, descriptor },
     '/v3/signTransaction': { signedPSBT: spend.signedPSBT },
   };
@@ -164,9 +174,11 @@ function fixture() {
     url,
     body: replies[new URL(url).pathname],
   }));
-  const client = createAssistedTestnetService({ getTrialContext: () => context, post });
+  const createClient = () => createAssistedTestnetService({ getTrialContext: () => context, post });
+  const client = createClient();
   return {
     client,
+    createClient,
     post,
     replies,
     setupData,
@@ -331,6 +343,140 @@ describe('Assisted testnet service contract candidate', () => {
     expect(test.post).toHaveBeenCalledTimes(2);
     test.replies['/v3/enrollAssistedWallet'] = { enrolled: true, descriptor: 'different policy' };
     await expect(confirmed.enroll(input)).rejects.toThrow('did not confirm the reviewed policy');
+  });
+
+  it('reopens an issued key in a fresh session and retains the exact reviewed policy', async () => {
+    const test = fixture();
+    const issued = await test.client.issueServerKey(restrictions);
+    const context = test.getContext();
+    test.setContext({ ...context, session: { ...context.session, id: 'new-session' } });
+    const client = test.createClient();
+    const input = {
+      scope: issued.scope,
+      policy: test.policy,
+      reviewedDescriptor: test.descriptor,
+      verificationToken: '012345',
+    };
+    const opening = client.reopenServerKey(input);
+    test.policy.hardware.masterFingerprint = 'AABBCCDD';
+    test.policy.server.origin.sourceId = 'other-server';
+    input.reviewedDescriptor = 'different-descriptor';
+    const reopened = await opening;
+
+    expect(reopened.scope).toEqual(issued.scope);
+    expect(reopened.signer).toEqual(issued.signer);
+    expect(reopened.descriptor).toBe(test.descriptor);
+    expect(Object.keys(reopened).sort()).toEqual(['descriptor', 'enroll', 'scope', 'signer']);
+    expect(Object.isFrozen(reopened.scope)).toBe(true);
+    expect(test.post).toHaveBeenCalledTimes(2);
+    expect(test.post).toHaveBeenLastCalledWith({
+      context: test.getContext(),
+      url: `${origin}/v3/fetchSignerSetup`,
+      redirect: 'error',
+      body: { id: issued.signer.origin.sourceId, verificationToken: '012345' },
+    });
+    await expect(reopened.enroll('023456')).resolves.toHaveProperty('descriptor', test.descriptor);
+    expect(test.post).toHaveBeenCalledTimes(3);
+    expect(test.post).toHaveBeenLastCalledWith({
+      context: test.getContext(),
+      url: `${origin}/v3/enrollAssistedWallet`,
+      redirect: 'error',
+      body: {
+        id: issued.signer.origin.sourceId,
+        verificationToken: '023456',
+        descriptor: test.descriptor,
+      },
+    });
+  });
+
+  it('rejects a changed issuance scope, review or malformed code before transport', async () => {
+    const test = fixture();
+    const { scope } = await test.client.issueServerKey(restrictions);
+    const input = {
+      scope,
+      policy: test.policy,
+      reviewedDescriptor: test.descriptor,
+      verificationToken: '012345',
+    };
+    const client = test.createClient();
+    const changedScopes = [
+      { accountId: 'another-account' },
+      { nativeAppId: 'io.example.different-app' },
+      { genesisHash: '0'.repeat(64) },
+      { serviceOrigin: 'https://another-testnet.example' },
+    ];
+    for (const changed of changedScopes) {
+      await expect(
+        client.reopenServerKey({ ...input, scope: { ...scope, ...changed } })
+      ).rejects.toThrow('different setup scope');
+    }
+    await expect(client.reopenServerKey({ ...input, verificationToken: '01234A' })).rejects.toThrow(
+      'six-digit code'
+    );
+    await expect(
+      client.reopenServerKey({ ...input, reviewedDescriptor: 'changed' })
+    ).rejects.toThrow('Reviewed Assisted testnet policy changed');
+    test.policy.server.origin.sourceId = 'AABBCCDD';
+    await expect(client.reopenServerKey(input)).rejects.toThrow(
+      'Invalid Assisted testnet Server Key'
+    );
+    expect(test.post).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [{ valid: false }, 'requires the original primary authenticator'],
+    [{ linkedViaSecondary: true }, 'requires the original primary authenticator'],
+    [{ linkedViaSecondary: undefined }, 'requires the original primary authenticator'],
+    [
+      { policy: { verification: { method: 'TWO_FA', verifier: 'unredacted' } } },
+      'authenticator metadata',
+    ],
+    [{ masterFingerprint: 'AABBCCDD' }, 'differs from the reviewed key'],
+    [{ id: keys[0].id, xpub: keys[0].origin.xpub }, 'differs from the reviewed key'],
+  ])('rejects mismatched or unconfirmed public lookup responses %#', async (override, message) => {
+    const test = fixture();
+    const { scope } = await test.client.issueServerKey(restrictions);
+    const route = '/v3/fetchSignerSetup';
+    test.replies[route] = { ...(test.replies[route] as object), ...override };
+    await expect(
+      test.createClient().reopenServerKey({
+        scope,
+        policy: test.policy,
+        reviewedDescriptor: test.descriptor,
+        verificationToken: '012345',
+      })
+    ).rejects.toThrow(message);
+    expect(test.post).toHaveBeenCalledTimes(2);
+    expect(test.post).toHaveBeenLastCalledWith(
+      expect.objectContaining({ url: `${origin}${route}` })
+    );
+  });
+
+  it('discards a stale lookup and refuses enrollment on a handle from a stale session', async () => {
+    const test = fixture();
+    const { scope } = await test.client.issueServerKey(restrictions);
+    const client = test.createClient();
+    const input = {
+      scope,
+      policy: test.policy,
+      reviewedDescriptor: test.descriptor,
+      verificationToken: '012345',
+    };
+    const reopened = await client.reopenServerKey(input);
+    const changeSession = (id: string) => {
+      const current = test.getContext();
+      test.setContext({ ...current, session: { ...current.session, id } });
+    };
+    changeSession('second-session');
+    await expect(reopened.enroll('023456')).rejects.toThrow('context changed');
+    expect(test.post).toHaveBeenCalledTimes(2);
+
+    test.post.mockImplementationOnce(async ({ url }) => {
+      changeSession('third-session');
+      return { url, body: test.replies['/v3/fetchSignerSetup'] };
+    });
+    await expect(client.reopenServerKey(input)).rejects.toThrow('context changed');
+    expect(test.post).toHaveBeenCalledTimes(3);
   });
 
   it('keeps validated policy and prevout snapshots across transport awaits', async () => {
