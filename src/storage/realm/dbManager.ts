@@ -137,6 +137,28 @@ const updateObjectById = (schema: RealmSchema, id: string, updateProps: any) => 
   }
 };
 
+/** Atomically derives an update from the latest managed Realm object. */
+const updateObjectByIdWith = (
+  schema: RealmSchema,
+  id: string,
+  transform: (object: any) => any
+) => {
+  try {
+    const object = getObjectById(schema, id);
+    if (!object) return false;
+    realm.write(() => {
+      const updateProps = transform(object);
+      if (!updateProps) return;
+      notifyRecoveryUpdate(schema, object, updateProps);
+      for (const [key, value] of Object.entries(updateProps)) object[key] = value;
+    });
+    return true;
+  } catch (err) {
+    console.error({ err });
+    return false;
+  }
+};
+
 /**
  * generic :: updates the object, corresponding to provided schema and id, w/ supplied props
  * @param  {RealmSchema} schema
@@ -287,6 +309,7 @@ export default {
   getObjectById,
   getObjectByPrimaryId,
   updateObjectById,
+  updateObjectByIdWith,
   updateObjectByPrimaryId,
   getCollection,
   getObjectByField,

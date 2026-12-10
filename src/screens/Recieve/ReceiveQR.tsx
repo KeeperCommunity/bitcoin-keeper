@@ -5,7 +5,7 @@ import { hp, wp } from 'src/constants/responsive';
 import KeeperQRCode from 'src/components/KeeperQRCode';
 
 type Props = {
-  qrValue: string;
+  qrValue: string | null;
   qrSize?: number;
 };
 
@@ -19,13 +19,14 @@ function ReceiveQR({ qrValue, qrSize }: Props) {
       background={`${colorMode}.fadedGray`}
       borderColor={`${colorMode}.fadedGray`}
     >
-      {/* Passing 'address' is needed since passing empty string will throw error in QRCode component */}
-      <KeeperQRCode
-        qrData={qrValue || 'address'}
-        logoBackgroundColor="transparent"
-        size={qrSize || wp(205)}
-        showLogo
-      />
+      {qrValue && (
+        <KeeperQRCode
+          qrData={qrValue}
+          logoBackgroundColor="transparent"
+          size={qrSize || wp(205)}
+          showLogo
+        />
+      )}
     </Box>
   );
 }

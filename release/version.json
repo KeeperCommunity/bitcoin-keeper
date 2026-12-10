@@ -1,21 +1,21 @@
 {
-  "version": "2.6.6",
-  "androidVersionCode": 629,
-  "iosBuildNumber": 622,
+  "version": "2.6.7",
+  "androidVersionCode": 630,
+  "iosBuildNumber": 623,
   "baselines": {
     "android": {
       "applicationId": "io.hexawallet.bitcoinkeeper",
-      "verifiedAt": "2026-11-25T12:01:41Z",
-      "highestUploadedBuild": 628,
-      "highestMarketingVersion": "2.6.5",
-      "productionRelease": "628 (2.6.5)"
+      "verifiedAt": "2026-12-10T11:01:34Z",
+      "highestUploadedBuild": 629,
+      "highestMarketingVersion": "2.6.6",
+      "productionRelease": "629 (2.6.6)"
     },
     "ios": {
       "applicationId": "io.hexawallet.keeper",
-      "verifiedAt": "2026-11-25T11:23:58Z",
-      "highestUploadedBuild": 621,
-      "highestMarketingVersion": "2.6.5",
-      "productionRelease": "621 (2.6.5)"
+      "verifiedAt": "2026-12-10T10:55:38Z",
+      "highestUploadedBuild": 622,
+      "highestMarketingVersion": "2.6.6",
+      "productionRelease": "622 (2.6.6)"
     }
   }
 }

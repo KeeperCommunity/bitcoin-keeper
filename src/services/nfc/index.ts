@@ -43,99 +43,201 @@ function rtdValueToName(value) {
 }
 
 export default class NFC {
+  private static operationId = 0;
+  private static nativeCleanup: Promise<void> = Promise.resolve();
+  private static pendingNativeCleanup: Promise<void> | null = null;
+  private static activeOperation: {
+    id: number;
+    cancelled: boolean;
+    ready: Promise<void>;
+    cancelSignal: Promise<void>;
+    cancel: () => void;
+  } | null = null;
+
+  private static cancellationError = () => {
+    const error = new Error('NFC operation cancelled');
+    error.name = 'NfcOperationCancelled';
+    return error;
+  };
+
+  private static queueNativeCleanup = () => {
+    if (NFC.pendingNativeCleanup) return NFC.pendingNativeCleanup;
+    const cleanup = NFC.nativeCleanup.catch(() => {}).then(() => NfcManager.cancelTechnologyRequest());
+    NFC.nativeCleanup = cleanup.catch(() => {});
+    NFC.pendingNativeCleanup = cleanup.finally(() => {
+      if (NFC.pendingNativeCleanup === cleanupPromise) NFC.pendingNativeCleanup = null;
+    });
+    const cleanupPromise = NFC.pendingNativeCleanup;
+    return cleanupPromise;
+  };
+
+  private static cancelOperation = (operation: NonNullable<typeof NFC.activeOperation>) => {
+    if (!operation.cancelled) {
+      operation.cancelled = true;
+      operation.cancel();
+    }
+    return NFC.queueNativeCleanup();
+  };
+
+  private static beginOperation = () => {
+    const previous = NFC.activeOperation;
+    let cancel!: () => void;
+    const cancelSignal = new Promise<void>((resolve) => {
+      cancel = resolve;
+    });
+    const operation = {
+      id: ++NFC.operationId,
+      cancelled: false,
+      ready: previous ? NFC.cancelOperation(previous) : NFC.nativeCleanup,
+      cancelSignal,
+      cancel,
+    };
+    // Ownership is claimed synchronously, before either starter can cross an
+    // await and overwrite the other operation.
+    NFC.activeOperation = operation;
+    return operation;
+  };
+
+  private static owns = (operation: NonNullable<typeof NFC.activeOperation>) =>
+    NFC.activeOperation === operation;
+
+  private static assertOwner = (operation: NonNullable<typeof NFC.activeOperation>) => {
+    if (operation.cancelled || !NFC.owns(operation)) throw NFC.cancellationError();
+  };
+
+  private static observe = async <T>(
+    operation: NonNullable<typeof NFC.activeOperation>,
+    work: () => Promise<T>,
+  ) => {
+    NFC.assertOwner(operation);
+    const cancelled = Symbol('cancelled');
+    const result = await Promise.race([work(), operation.cancelSignal.then(() => cancelled)]);
+    if (result === cancelled) throw NFC.cancellationError();
+    NFC.assertOwner(operation);
+    return result as T;
+  };
+
+  private static prepare = async (operation: NonNullable<typeof NFC.activeOperation>) => {
+    await operation.ready;
+    NFC.assertOwner(operation);
+  };
+
+  private static finish = (operation: NonNullable<typeof NFC.activeOperation>) => {
+    if (NFC.owns(operation)) NFC.activeOperation = null;
+  };
+
+  private static cleanupOwned = async (
+    operation: NonNullable<typeof NFC.activeOperation>,
+    message?: string,
+  ) => {
+    if (!NFC.owns(operation)) return;
+    if (message && Platform.OS === 'ios') {
+      await NfcManager.invalidateSessionWithErrorIOS(message);
+      if (!NFC.owns(operation)) return;
+    }
+    await NFC.queueNativeCleanup();
+  };
+
   public static read = async (techRequest: NfcTech | NfcTech[]) => {
+    const operation = NFC.beginOperation();
+    await NFC.prepare(operation);
     try {
-      const supported = await NfcManager.isSupported();
-      if (supported) {
-        await NfcManager.start();
-        await NfcManager.requestTechnology(techRequest);
-        let tag = await NfcManager.getTag();
-        while (!tag.ndefMessage) {
-          if (Platform.OS === 'ios') {
-            await NfcManager.setAlertMessageIOS('Reading... Keep your device NFC chip aligned');
-            await NfcManager.restartTechnologyRequestIOS();
-          }
-
-          tag = await NfcManager.getTag();
-        }
-        if (tag.ndefMessage) {
-          if (Platform.OS === 'ios') {
-            await NfcManager.setAlertMessageIOS('Success');
-          }
-          await NfcManager.cancelTechnologyRequest();
-        }
-
-        const records = tag.ndefMessage.map((record) => {
-          const tnfName = tnfValueToName(record.tnf);
-          const rtdName = rtdValueToName(record.type);
-          let data;
-          if (rtdName === 'URI') {
-            data = Ndef.uri.decodePayload(record.payload as any);
-          } else if (rtdName === 'TEXT') {
-            data = Ndef.text.decodePayload(record.payload as any);
-          } else if (tnfName === 'EXTERNAL_TYPE') {
-            data = Buffer.from(record.payload).toString('base64');
-          } else {
-            data = JSON.parse(Buffer.from(record.payload).toString());
-          }
-          return { data, rtdName, tnfName };
-        });
-        return records;
-      }
-    } catch (error) {
-      if (error.toString() === 'Error') {
-        // ignore when nfc is dismissed
-        throw error;
-      } else {
-        captureError(error);
+      const supported = await NFC.observe(operation, () => NfcManager.isSupported());
+      if (!supported) return;
+      await NFC.observe(operation, () => NfcManager.start());
+      await NFC.observe(operation, () => NfcManager.requestTechnology(techRequest));
+      let tag = await NFC.observe(operation, () => NfcManager.getTag());
+      while (!tag.ndefMessage) {
         if (Platform.OS === 'ios') {
-          await NfcManager.invalidateSessionWithErrorIOS('Something went wrong!');
+          await NFC.observe(
+            operation,
+            () => NfcManager.setAlertMessageIOS('Reading... Keep your device NFC chip aligned'),
+          );
+          await NFC.observe(operation, () => NfcManager.restartTechnologyRequestIOS());
         }
-        await NfcManager.cancelTechnologyRequest();
-        throw error;
+        tag = await NFC.observe(operation, () => NfcManager.getTag());
       }
+
+      if (Platform.OS === 'ios') {
+        await NFC.observe(operation, () => NfcManager.setAlertMessageIOS('Success'));
+      }
+      await NFC.observe(operation, () => NFC.queueNativeCleanup());
+
+      return tag.ndefMessage.map((record) => {
+        const tnfName = tnfValueToName(record.tnf);
+        const rtdName = rtdValueToName(record.type);
+        let data;
+        if (rtdName === 'URI') {
+          data = Ndef.uri.decodePayload(record.payload as any);
+        } else if (rtdName === 'TEXT') {
+          data = Ndef.text.decodePayload(record.payload as any);
+        } else if (tnfName === 'EXTERNAL_TYPE') {
+          data = Buffer.from(record.payload).toString('base64');
+        } else {
+          data = JSON.parse(Buffer.from(record.payload).toString());
+        }
+        return { data, rtdName, tnfName };
+      });
+    } catch (error) {
+      if (error instanceof Error && error.name === 'NfcOperationCancelled') throw error;
+      if (error.toString() !== 'Error') {
+        captureError(error);
+        if (NFC.owns(operation)) {
+          await NFC.cleanupOwned(operation, 'Something went wrong!');
+        }
+      }
+      throw error;
+    } finally {
+      NFC.finish(operation);
     }
   };
 
   public static send = async (techRequest: NfcTech | NfcTech[], bytes: number[]) => {
+    const operation = NFC.beginOperation();
+    await NFC.prepare(operation);
     try {
-      const supported = await NfcManager.isSupported();
-      if (supported) {
-        await NfcManager.start();
-        await NfcManager.requestTechnology(techRequest);
+      const supported = await NFC.observe(operation, () => NfcManager.isSupported());
+      if (!supported) return;
+      await NFC.observe(operation, () => NfcManager.start());
+      await NFC.observe(operation, () => NfcManager.requestTechnology(techRequest));
 
-        if (Platform.OS === 'ios') {
-          await NfcManager.setAlertMessageIOS('Hold your device steady...');
-        }
+      if (Platform.OS === 'ios') {
+        await NFC.observe(operation, () => NfcManager.setAlertMessageIOS('Hold your device steady...'));
+      }
 
-        while (true) {
-          try {
-            const data = await NfcManager.ndefHandler.writeNdefMessage(bytes);
-            if (Platform.OS === 'ios') {
-              await NfcManager.setAlertMessageIOS('Success');
-            }
-            await NfcManager.cancelTechnologyRequest();
-            return { data };
-          } catch (writeError) {
-            if (writeError.toString() === 'Error') {
-              if (Platform.OS === 'ios') {
-                await NfcManager.setAlertMessageIOS('Please align the NFC reader...');
-              }
-              // Small delay before retry
-              await new Promise((resolve) => setTimeout(resolve, 500));
-              continue;
-            }
-            throw writeError;
+      while (true) {
+        try {
+          const data = await NFC.observe(operation, () => NfcManager.ndefHandler.writeNdefMessage(bytes));
+          if (Platform.OS === 'ios') {
+            await NFC.observe(operation, () => NfcManager.setAlertMessageIOS('Success'));
           }
+          await NFC.observe(operation, () => NFC.queueNativeCleanup());
+          return { data };
+        } catch (writeError) {
+          if (writeError instanceof Error && writeError.name === 'NfcOperationCancelled') throw writeError;
+          if (writeError.toString() === 'Error') {
+            if (Platform.OS === 'ios') {
+              await NFC.observe(
+                operation,
+                () => NfcManager.setAlertMessageIOS('Please align the NFC reader...'),
+              );
+            }
+            await NFC.observe(operation, () => new Promise((resolve) => setTimeout(resolve, 500)));
+            continue;
+          }
+          throw writeError;
         }
       }
     } catch (error) {
-      console.log('NFC write error:', error);
-      if (Platform.OS === 'ios') {
-        await NfcManager.invalidateSessionWithErrorIOS('Something went wrong!');
+      if (!(error instanceof Error && error.name === 'NfcOperationCancelled')) {
+        console.log('NFC write error:', error);
+        if (NFC.owns(operation)) {
+          await NFC.cleanupOwned(operation, 'Something went wrong!');
+        }
       }
-      await NfcManager.cancelTechnologyRequest();
       throw error;
+    } finally {
+      NFC.finish(operation);
     }
   };
 
@@ -149,8 +251,15 @@ export default class NFC {
     NfcManager.invalidateSessionWithErrorIOS(message);
 
   public static cancelRequest = async () => {
-    const isEnabled = await NfcManager.isEnabled();
-    if (isEnabled) NfcManager.cancelTechnologyRequest();
+    const operation = NFC.activeOperation;
+    if (operation) {
+      // Release logical ownership immediately; native closure remains held by
+      // the shared barrier and every later starter awaits it.
+      NFC.activeOperation = null;
+      await NFC.cancelOperation(operation);
+      return;
+    }
+    await NFC.queueNativeCleanup();
   };
 
   public static startTagSession = async ({

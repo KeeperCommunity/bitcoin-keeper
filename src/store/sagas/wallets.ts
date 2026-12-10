@@ -1219,13 +1219,31 @@ function* refreshWalletsWorker({
         writeScope.networkType !== refreshScope.networkType
       )
         return false;
+      let persistedSpecs: any;
       const persisted = yield call(() => {
         assertCurrentScope();
-        return dbManager.updateObjectById(
-          synchedWallet.entityKind === EntityKind.VAULT ? RealmSchema.Vault : RealmSchema.Wallet,
-          synchedWallet.id,
-          { specs: synchedWallet.specs }
-        );
+        const schema = synchedWallet.entityKind === EntityKind.VAULT
+          ? RealmSchema.Vault : RealmSchema.Wallet;
+        return dbManager.updateObjectByIdWith(schema, synchedWallet.id, (currentEntity) => {
+          assertCurrentScope();
+          const currentSpecs = (getJSONFromRealmObject(currentEntity) as unknown as Wallet | Vault).specs;
+          const mergedSpecs = _.cloneDeep(synchedWallet.specs);
+          const latestChoices = new Map<string, any>();
+          for (const coin of [...(currentSpecs.confirmedUTXOs || []),
+            ...(currentSpecs.unconfirmedUTXOs || [])])
+            if (coin.isManualOverride) latestChoices.set(`${coin.txId}:${coin.vout}`, coin);
+          for (const coin of [...(mergedSpecs.confirmedUTXOs || []),
+            ...(mergedSpecs.unconfirmedUTXOs || [])]) {
+            const choice = latestChoices.get(`${coin.txId}:${coin.vout}`);
+            if (choice) {
+              coin.spendability = choice.spendability;
+              coin.isManualOverride = true;
+              coin.dustReason = choice.dustReason;
+            }
+          }
+          persistedSpecs = mergedSpecs;
+          return { specs: mergedSpecs };
+        });
       });
       if (!persisted) throw new Error('Failed to persist refreshed wallet');
       const priorCounters = recoverableCountersBeforeSync.get(synchedWallet.id);
@@ -1245,7 +1263,14 @@ function* refreshWalletsWorker({
         }
       }
 
-      if (options.addNotifications && newDustUTXOs.length > 0) {
+      const persistedDust = new Set(
+        [...(persistedSpecs?.confirmedUTXOs || []), ...(persistedSpecs?.unconfirmedUTXOs || [])]
+          .filter((coin: any) => coin.spendability === 'doNotSpend' && !coin.isManualOverride)
+          .map((coin: any) => `${coin.txId}:${coin.vout}`)
+      );
+      if (options.addNotifications && newDustUTXOs.some(
+        (coin) => persistedDust.has(`${coin.txId}:${coin.vout}`)
+      )) {
         yield put(setPendingDustToast(synchedWallet.id));
       }
     } // end for (synchedWalletWithUTXOs)

@@ -146,6 +146,7 @@ const accountOwnedActions = new Set([
 const accountOwnedUtxoUiActions = new Set([
   'utxos/setSyncingUTXOs',
   'utxos/setSyncingUTXOError',
+  'utxos/setManualCoinChoiceResult',
   'utxos/resetState',
 ]);
 const bindActionOrigin = (api) => {

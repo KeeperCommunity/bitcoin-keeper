@@ -1,18 +1,19 @@
 import { Box, HStack, useColorMode, VStack } from '@gluestack-ui/themed-native-base';
-import { ActivityIndicator, StyleSheet } from 'react-native';
+import { ActivityIndicator, AppState, StyleSheet } from 'react-native';
 import {
   Camera,
+  type CameraDevice,
   useCameraDevices,
   useCameraPermission,
   useCodeScanner,
 } from 'react-native-vision-camera';
 import { useFocusEffect } from '@react-navigation/native';
-import { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { URRegistryDecoder } from 'src/services/qr/bc-ur-registry';
 import { decodeURBytes } from 'src/services/qr';
 import { hp, windowWidth, wp } from 'src/constants/responsive';
 import UploadImage from './UploadImage';
-import { ImageLibraryOptions, launchImageLibrary } from 'react-native-image-picker';
+import { type ImagePickerResponse, launchImageLibrary } from 'react-native-image-picker';
 import RNQRGenerator from 'rn-qr-generator';
 import useToastMessage from 'src/hooks/useToastMessage';
 import Text from './KeeperText';
@@ -23,37 +24,20 @@ import { Psbt } from 'bitcoinjs-lib';
 import { LocalizationContext } from 'src/context/Localization/LocContext';
 import CameraUnauthorized from './CameraUnauthorized';
 
-let decoder = new URRegistryDecoder();
+type ScanProps = { onScanCompleted: (data: any) => void };
 
-function QRScanner({
-  onScanCompleted,
-  hideCamera = false,
-}: {
-  onScanCompleted: (data) => void;
-  hideCamera?: boolean;
-}) {
-  const { colorMode } = useColorMode();
-
-  const [isFocused, setIsFocused] = useState(false);
-  const [qrPercent, setQrPercent] = useState(0);
-  const [qrData, setData] = useState(0);
-  const [hasError, setHasError] = useState(false);
-  const bbqrArray = useRef([]);
-  const { translations } = useContext(LocalizationContext);
-  const { error: errorText } = translations;
-  const hasScannedRef = useRef(false);
+function QRScanner({ onScanCompleted, hideCamera = false }: ScanProps & { hideCamera?: boolean }) {
+  const nextSession = useRef(0);
+  const [session, setSession] = useState<number | null>(null);
   const { hasPermission, requestPermission } = useCameraPermission();
   const devices = useCameraDevices();
-  const device = devices.find((device) => device.position == 'back');
-
-  const { showToast } = useToastMessage();
+  const device = devices.find((camera) => camera.position === 'back');
 
   useFocusEffect(
     useCallback(() => {
-      setIsFocused(true);
-      return () => {
-        setIsFocused(false);
-      };
+      nextSession.current += 1;
+      setSession(nextSession.current);
+      return () => setSession(null);
     }, [])
   );
 
@@ -61,175 +45,245 @@ function QRScanner({
     if (!hasPermission) requestPermission();
   }, []);
 
-  // eslint-disable-next-line no-promise-executor-return
-  const sleep = async (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const resetQR = useCallback(
-    async (error = false) => {
-      await sleep(500);
-      setData(0);
-      setQrPercent(0);
-      if (error || hasError) {
-        showToast(errorText.invalidQRscanned, <ToastErrorIcon />);
-        decoder = new URRegistryDecoder();
-        await sleep(3000);
-      }
-      setHasError(false);
-    },
-    [hasError]
+  return session !== null && !hideCamera ? (
+    <ScannerSession
+      key={session}
+      onScanCompleted={onScanCompleted}
+      device={hasPermission ? device : undefined}
+    />
+  ) : (
+    <Box style={styles.cameraView} />
   );
+}
+
+type SessionProps = ScanProps & { device?: CameraDevice };
+
+// A native gallery picker can temporarily background the app. Keep its reply with
+// this route, but only decode it in an active scan attempt on return.
+function ScannerSession(props: SessionProps) {
+  const [foregroundAttempt, setForegroundAttempt] = useState<number | null>(
+    AppState.currentState === 'active' ? 0 : null
+  );
+  const attemptNumber = useRef(0);
+  const [reply, setReply] = useState<ImagePickerResponse | null>(null);
+  const [picking, setPicking] = useState(false);
+  const mounted = useRef(false);
+
+  useLayoutEffect(() => {
+    mounted.current = true;
+    const update = (state: typeof AppState.currentState) => {
+      if (state === 'active') {
+        const id = ++attemptNumber.current;
+        setForegroundAttempt((previous) => previous ?? id);
+      } else {
+        setForegroundAttempt(null);
+      }
+    };
+    const subscription = AppState.addEventListener('change', update);
+    update(AppState.currentState);
+    return () => {
+      mounted.current = false;
+      subscription.remove();
+    };
+  }, []);
+
+  async function chooseImage() {
+    setPicking(true);
+    let result: ImagePickerResponse;
+    try {
+      result = await launchImageLibrary({
+        quality: 1,
+        maxWidth: 500,
+        maxHeight: 500,
+        mediaType: 'photo',
+      });
+    } catch {
+      result = { errorCode: 'others' };
+    }
+    if (mounted.current) {
+      setReply(result);
+      setPicking(false);
+    }
+  }
+
+  const consumeReply = useCallback(() => setReply(null), []);
+  return foregroundAttempt !== null ? (
+    <ScanAttempt
+      key={foregroundAttempt}
+      {...props}
+      picking={picking}
+      reply={reply}
+      consumeReply={consumeReply}
+      chooseImage={chooseImage}
+    />
+  ) : (
+    <Box style={styles.cameraView} />
+  );
+}
+
+function ScanAttempt({
+  device,
+  onScanCompleted,
+  picking,
+  reply,
+  consumeReply,
+  chooseImage,
+}: SessionProps & {
+  picking: boolean;
+  reply: ImagePickerResponse | null;
+  consumeReply: () => void;
+  chooseImage: () => void;
+}) {
+  const { colorMode } = useColorMode();
+  const {
+    translations: { error: errorText },
+  } = useContext(LocalizationContext);
+  const { showToast } = useToastMessage();
+  const [qrPercent, setQrPercent] = useState(0);
+  const decoder = useRef<URRegistryDecoder | null>(null);
+  const parts = useRef<string[]>([]);
+  const completed = useRef(false);
+  const busy = useRef(false);
+  const [readingImage, setReadingImage] = useState(false);
+  const retryAt = useRef(0);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  function canScan() {
+    return mounted.current && AppState.currentState === 'active' && !completed.current;
+  }
+
+  function resetParts() {
+    decoder.current = null;
+    parts.current = [];
+    setQrPercent(0);
+  }
+
+  function scan(value: string) {
+    if (!canScan() || !value) return;
+    let result;
+    try {
+      if (value.startsWith('B$')) {
+        const { total, index } = extractBBQRIndex(value);
+        if (!parts.current.length) parts.current = Array(total).fill('');
+        parts.current[index] = value;
+        const count = parts.current.filter(Boolean).length;
+        setQrPercent(Math.round((count / total) * 100));
+        if (count !== total) return;
+        const { raw } = joinQRs(parts.current);
+        try {
+          result = JSON.parse(new TextDecoder('utf-8').decode(raw));
+        } catch {
+          result = Buffer.from(raw).toString('base64');
+        }
+      } else if (value.startsWith('UR') || value.startsWith('ur')) {
+        if (!decoder.current) decoder.current = new URRegistryDecoder();
+        const { data, percentage } = decodeURBytes(decoder.current, value);
+        setQrPercent(percentage);
+        if (!data) return;
+        result = data;
+      } else {
+        result = value;
+        if (isHexadecimal(value)) {
+          const base64 = Buffer.from(value, 'hex').toString('base64');
+          try {
+            if (Psbt.fromBase64(base64)) result = base64;
+          } catch {
+            // A regular hexadecimal QR remains text.
+          }
+        }
+      }
+    } catch {
+      resetParts();
+      retryAt.current = Date.now() + 1000;
+      showToast(errorText.invalidQRscanned, <ToastErrorIcon />);
+      return;
+    }
+
+    completed.current = true;
+    setQrPercent(100);
+    onScanCompleted(result);
+  }
 
   useEffect(() => {
-    if (qrData && !hasScannedRef.current) {
-      hasScannedRef.current = true;
-      onScanCompleted(qrData);
-      resetQR();
-    }
-    return () => {
-      decoder = new URRegistryDecoder();
+    if (!reply) return;
+    consumeReply();
+    const release = () => {
+      busy.current = false;
+      setReadingImage(false);
     };
-  }, [qrData && !hasScannedRef.current]);
-
-  const onBarCodeRead = useCallback(
-    (data) => {
-      if (!qrData && !hasError) {
-        if (data.data.startsWith('B$')) {
-          try {
-            if (bbqrArray.current.length > 0 && bbqrArray.current.every((item) => item !== null))
-              return;
-            const { total, index } = extractBBQRIndex(data.data);
-            if (!bbqrArray.current.length) {
-              bbqrArray.current = Array(total).fill(null);
-              bbqrArray.current[index] = data.data;
-              setQrPercent(Math.round((1 / total) * 100));
-            } else {
-              if (!bbqrArray.current[index]) {
-                bbqrArray.current[index] = data.data;
-                setQrPercent(
-                  Math.round(
-                    (bbqrArray.current.filter((item) => item !== null).length / total) * 100
-                  )
-                );
-              }
-              if (bbqrArray.current.every((item) => item !== null)) {
-                setQrPercent(100);
-                const reassembled = joinQRs(bbqrArray.current);
-                try {
-                  const decoder = new TextDecoder('utf-8');
-                  const jsonString = decoder.decode(reassembled.raw);
-
-                  const jsonData = JSON.parse(jsonString);
-                  setData(jsonData);
-                } catch {
-                  // Should be a PSBT
-                  setData(Buffer.from(reassembled.raw).toString('base64'));
-                }
-              }
-            }
-          } catch (error) {
-            console.log('🚀 ~ error:', error);
-            setHasError(true);
-            resetQR(true);
-          }
-        } else {
-          if (!data.data.startsWith('UR') && !data.data.startsWith('ur')) {
-            if (isHexadecimal(data.data)) {
-              // for hex response from coldcardQ
-              const binaryData = Buffer.from(data.data, 'hex');
-              try {
-                if (Psbt.fromBase64(binaryData.toString('base64'))) {
-                  setData(binaryData.toString('base64'));
-                } else {
-                  setData(data.data);
-                }
-              } catch {
-                setData(data.data);
-              }
-
-              setQrPercent(100);
-            } else {
-              setData(data.data);
-              setQrPercent(100);
-            }
-          } else {
-            try {
-              const { data: qrInfo, percentage } = decodeURBytes(decoder, data.data);
-              if (qrInfo) {
-                setData(qrInfo);
-              }
-              setQrPercent(percentage);
-            } catch {
-              setHasError(true);
-              resetQR(true);
-            }
-          }
+    const read = async () => {
+      if (!canScan()) return;
+      if (reply.didCancel) {
+        resetParts();
+        return;
+      }
+      if (reply.errorCode) {
+        if (reply.errorCode === 'permission') showToast(errorText.PermissionNotSatisfied);
+        else if (reply.errorCode === 'camera_unavailable') showToast(errorText.cameraNotAvailable);
+        else showToast(errorText.invalidOrNoRelatedQR);
+        resetParts();
+        return;
+      }
+      const uri = reply.assets?.[0]?.uri;
+      let value: string | undefined;
+      if (uri) {
+        try {
+          const result = await RNQRGenerator.detect({ uri });
+          value = result.values?.[0];
+        } catch {
+          // Missing and unreadable images use the same localized retry feedback.
         }
       }
-    },
-    [qrData, hasError]
-  );
-
-  const handleChooseImage = () => {
-    const options = {
-      quality: 1.0,
-      maxWidth: 500,
-      maxHeight: 500,
-      storageOptions: { skipBackup: true },
-      mediaType: 'photo',
-    } as ImageLibraryOptions;
-
-    launchImageLibrary(options, async (response) => {
-      try {
-        if (response.didCancel) {
-          // ignore if user canceled the process
-        } else if (response.errorCode === 'camera_unavailable') {
-          showToast(errorText.cameraNotAvailable);
-        } else if (response.errorCode === 'permission') {
-          showToast(errorText.PermissionNotSatisfied);
-        } else if (response.errorCode === 'others') {
-          showToast(response.errorMessage);
-        } else {
-          RNQRGenerator.detect({
-            uri: response.assets[0].uri,
-          })
-            .then((response) => {
-              const { values } = response;
-              onBarCodeRead({ data: values[0] });
-            })
-            .catch((error) => console.log('Cannot detect QR code in image', error));
-        }
-      } catch (_) {
+      if (!canScan()) return;
+      if (value) scan(value);
+      else {
+        resetParts();
         showToast(errorText.invalidOrNoRelatedQR);
       }
+    };
+    busy.current = true;
+    setReadingImage(true);
+    read().finally(() => {
+      if (mounted.current) release();
     });
-  };
+  }, [reply]);
 
   const codeScanner = useCodeScanner({
     codeTypes: ['qr', 'ean-13'],
     onCodeScanned: (codes) => {
-      onBarCodeRead({ data: codes[0].value });
+      const value = codes[0]?.value;
+      if (value && !busy.current && !picking && !reply && Date.now() >= retryAt.current)
+        scan(value);
     },
   });
+
+  function handleChooseImage() {
+    if (!busy.current && !picking && !reply && canScan()) {
+      busy.current = true;
+      chooseImage();
+    }
+  }
 
   return (
     <Box>
       <VStack style={styles.centerColumn}>
         <Box style={styles.qrcontainer}>
-          {hideCamera || isFocused ? (
-            <>
-              {!device || !hasPermission ? (
-                <CameraUnauthorized />
-              ) : (
-                <Camera
-                  style={styles.cameraView}
-                  device={device}
-                  isActive={isFocused}
-                  audio={false}
-                  codeScanner={codeScanner}
-                />
-              )}
-            </>
+          {device ? (
+            <Camera
+              style={styles.cameraView}
+              device={device}
+              isActive={!completed.current && !picking && !readingImage && !reply}
+              audio={false}
+              codeScanner={codeScanner}
+            />
           ) : (
-            <Box style={styles.cameraView} />
+            <CameraUnauthorized />
           )}
         </Box>
         <Box style={[styles.uploadButton, { top: windowWidth * 0.7 - 25 }]}>

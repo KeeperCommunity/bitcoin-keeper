@@ -18,6 +18,7 @@ import {
   predefinedTestnetNodes,
 } from 'src/services/electrum/predefinedNodes';
 import ElectrumClient from 'src/services/electrum/client';
+import { bundledNodeReplacements } from 'src/services/electrum/bundledNodeUpgrade';
 import { captureError } from 'src/services/sentry';
 import { setInitialNodesSaved, setTestnetFallbackNodeAdded } from '../reducers/network';
 import { RootState, store } from '../store';
@@ -95,6 +96,7 @@ export function* connectToNodeWorker(
     if (!contextIsCurrent()) return;
     const currentNodes: NodeDetail[] = yield call(dbManager.getCollection, RealmSchema.NodeConnect);
     if (!contextIsCurrent()) return;
+    const replacements = bundledNodeReplacements(currentNodes);
     const additions: NodeDetail[] = [];
     if (!areInitialNodesSaved) {
       const defaultNodes = yield call(dbManager.getCollection, RealmSchema.DefaultNodeConnect);
@@ -138,11 +140,30 @@ export function* connectToNodeWorker(
       }
     }
 
-    if (additions.length) {
+    if (additions.length || replacements.length) {
       if (!contextIsCurrent()) return;
       const operation = beginBackupLocalOperation(appId, originBackupWriteIntent, requestSession);
       const committedOperation = commitBackupLocalOperation(operation, (localRealm) => {
         if (!contextIsCurrent()) throw new Error('Electrum bootstrap account changed');
+        for (const { original, replacement } of replacements) {
+          const saved = localRealm.objects(RealmSchema.NodeConnect).filtered(
+            'id == $0 AND host == $1 AND port == $2 AND networkType == $3',
+            original.id,
+            original.host,
+            original.port,
+            original.networkType
+          )[0];
+          // Recheck private trust inside the guarded Realm write.
+          if (
+            saved &&
+            saved.useSSL === original.useSSL &&
+            saved.useKeeperNode === original.useKeeperNode &&
+            !saved.tlsCa
+          ) {
+            saved.host = replacement.host;
+            saved.port = replacement.port;
+          }
+        }
         for (const node of additions) localRealm.create(RealmSchema.NodeConnect, node);
       });
       if (!committedOperation.committed) throw new Error('Unable to save Electrum servers');

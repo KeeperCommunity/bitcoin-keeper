@@ -77,9 +77,6 @@ function ReceiveScreen({ route }: { route }) {
   const [equivalentAmount, setEquivalentAmount] = useState<string | number>('0');
 
   const wallet: Wallet | Vault = route?.params?.wallet;
-  // const amount = route?.params?.amount;
-  const [receivingAddress, setReceivingAddress] = useState(null);
-  const [paymentURI, setPaymentURI] = useState(null);
 
   const { translations } = useContext(LocalizationContext);
   const { common, home, wallet: walletTranslation, vault: vaultTranslations } = translations;
@@ -89,11 +86,32 @@ function ReceiveScreen({ route }: { route }) {
   const [addVerifiableSigners, setAddVerifiableSigners] = useState([]);
   const [signersNeedRegistration, setSignersNeedRegistration] = useState([]);
 
-  const [currentAddressIdx, setCurrentAddressIdx] = useState(0);
+  const [currentAddressIdx, setCurrentAddressIdx] = useState(wallet.specs.nextFreeAddressIndex + 1);
   const [currentAddressIdxTempText, setCurrentAddressIdxTempText] = useState('');
-  const [totalAddressesCount, setTotalAddressesCount] = useState(0);
+  const [totalAddressesCount, setTotalAddressesCount] = useState(
+    wallet.specs.totalExternalAddresses
+  );
 
-  const [addressUsed, setAddressUsed] = useState(false);
+  const index = currentAddressIdx - 1;
+  const [derived, setDerived] = useState<{
+    wallet: Wallet | Vault;
+    index: number;
+    address: string;
+  } | null>(null);
+  const receivingAddress =
+    wallet.specs.addresses?.external?.[index] ||
+    (derived?.wallet === wallet && derived.index === index ? derived.address : null);
+
+  // Retry a pending lookup on the next render. An address for a different page is never displayed.
+  useEffect(() => {
+    if (receivingAddress || index < 0) return;
+    const address = WalletOperations.getExternalInternalAddressAtIdx(wallet, index);
+    if (address) setDerived({ wallet, index, address });
+  });
+
+  const addressUsed =
+    !!receivingAddress &&
+    wallet.specs.transactions.some((tx) => tx.recipientAddresses?.includes(receivingAddress));
 
   const dispatch = useAppDispatch();
   const selectedAppId = useAppSelector((state) => state.storage.appId);
@@ -122,48 +140,24 @@ function ReceiveScreen({ route }: { route }) {
 
   useEffect(() => {
     setCurrentAddressIdxTempText(currentAddressIdx.toString());
-    if (totalAddressesCount == 0) {
-      const receivingAddress = WalletOperations.getNextFreeAddress(wallet);
-      setReceivingAddress(receivingAddress);
-      setTotalAddressesCount(wallet.specs.totalExternalAddresses);
-      setCurrentAddressIdx(wallet.specs.nextFreeAddressIndex + 1);
-    } else {
-      const receivingAddress = WalletOperations.getExternalInternalAddressAtIdx(
-        wallet,
-        currentAddressIdx - 1
-      );
-      setReceivingAddress(receivingAddress);
-      setAddressUsed(
-        wallet.specs.transactions.some(
-          (tx) => tx.recipientAddresses && tx.recipientAddresses.includes(receivingAddress)
-        )
-      );
-    }
   }, [currentAddressIdx]);
 
-  function convertFiatToSats(fiatAmount: number) {
-    return exchangeRates && exchangeRates[currencyCode]
-      ? (fiatAmount / exchangeRates[currencyCode].last) * SATOSHIS_IN_BTC
-      : 0;
+  function getReceiveValue() {
+    if (!receivingAddress || !amount || Number(amount) === 0) return receivingAddress;
+    const value = Number(amount);
+    let amountBTC: number;
+    if (localCurrencyKind === CurrencyKind.BITCOIN) {
+      amountBTC = satsEnabled ? value / SATOSHIS_IN_BTC : value;
+    } else {
+      const rate = exchangeRates?.[currencyCode]?.last;
+      if (!(rate > 0)) return null;
+      amountBTC = Math.round((value / rate) * SATOSHIS_IN_BTC) / SATOSHIS_IN_BTC;
+    }
+    if (!Number.isFinite(amountBTC) || amountBTC <= 0) return null;
+    return WalletUtilities.generatePaymentURI(receivingAddress, { amount: amountBTC }).paymentURI;
   }
 
-  useEffect(() => {
-    if (amount) {
-      let convertedAmount;
-      if (localCurrencyKind === CurrencyKind.BITCOIN) {
-        if (satsEnabled) convertedAmount = parseInt(amount) / 1e8;
-        else convertedAmount = parseFloat(amount);
-      } else
-        convertedAmount =
-          parseInt(convertFiatToSats(parseFloat(amount)).toFixed(0).toString()) / 1e8;
-      if (convertedAmount) {
-        const newPaymentURI = WalletUtilities.generatePaymentURI(receivingAddress, {
-          amount: convertedAmount,
-        }).paymentURI;
-        setPaymentURI(newPaymentURI);
-      } else setPaymentURI(null);
-    } else if (paymentURI) setPaymentURI(null);
-  }, [amount]);
+  const receiveValue = getReceiveValue();
 
   useEffect(() => {
     const avSigner = vaultSigners.filter((signer) =>
@@ -402,9 +396,9 @@ function ReceiveScreen({ route }: { route }) {
               </Text>
             )}
           </TouchableOpacity>
-          <ReceiveQR qrValue={paymentURI || receivingAddress} qrSize={wp(windowWidth * 0.45)} />
+          <ReceiveQR qrValue={receiveValue} qrSize={wp(windowWidth * 0.45)} />
           <Box style={styles.addressContainer}>
-            <ReceiveAddress address={paymentURI || receivingAddress} />
+            <ReceiveAddress address={receiveValue} />
           </Box>
         </Box>
 
@@ -449,7 +443,7 @@ function ReceiveScreen({ route }: { route }) {
                   )
                 ) {
                   setCurrentAddressIdx(
-                    Math.min(totalAddressesCount, parseInt(currentAddressIdxTempText))
+                    Math.max(1, Math.min(totalAddressesCount, parseInt(currentAddressIdxTempText)))
                   );
                 } else {
                   setCurrentAddressIdxTempText(currentAddressIdx.toString());

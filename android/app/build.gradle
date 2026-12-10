@@ -133,8 +133,8 @@ android {
         buildConfigField "String", "KEEPER_ASSISTED_PROVISION_SHA256", '""'
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 629
-        versionName "2.6.6"
+        versionCode 630
+        versionName "2.6.7"
         missingDimensionStrategy 'react-native-camera', 'general'
         missingDimensionStrategy 'store', 'play'
         multiDexEnabled true

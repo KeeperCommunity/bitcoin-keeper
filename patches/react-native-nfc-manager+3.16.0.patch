@@ -1,0 +1,358 @@
+diff --git a/node_modules/react-native-nfc-manager/ios/NfcManager.m b/node_modules/react-native-nfc-manager/ios/NfcManager.m
+index 5869623c14a2329d5648751cb8e42e47d61e4661..79b929d20a24c22c00916266cf4029ddd5bc3b9a 100755
+--- a/node_modules/react-native-nfc-manager/ios/NfcManager.m
++++ b/node_modules/react-native-nfc-manager/ios/NfcManager.m
+@@ -8,6 +8,7 @@ @implementation NfcManager {
+     NSDictionary *nfcTechTypes;
+     NSArray *techRequestTypes;
+     RCTResponseSenderBlock techRequestCallback;
++    NSMutableArray<RCTResponseSenderBlock> *tagSessionCancellationCallbacks;
+ }
+ 
+ RCT_EXPORT_MODULE()
+@@ -50,6 +51,7 @@ - (instancetype)init
+ {
+     if (self = [super init]) {
+         NSLog(@"NfcManager created");
++        tagSessionCancellationCallbacks = [NSMutableArray new];
+         [[NSNotificationCenter defaultCenter] addObserver:self
+                                                  selector:@selector(handleBgNfcTagNotification:)
+                                                      name:kBgNfcTagNotification
+@@ -175,57 +177,78 @@ - (void)readerSession:(NFCNDEFReaderSession *)session didDetectNDEFs:(NSArray<NF
+     }
+ }
+ 
+-- (void)readerSession:(NFCNDEFReaderSession *)session didInvalidateWithError:(NSError *)error
++- (void)readerSession:(NFCNDEFReaderSession *)invalidatedSession didInvalidateWithError:(NSError *)error
+ {
+     NSLog(@"readerSession:didInvalidateWithError: (%@)", [error localizedDescription]);
++    // A legacy NDEF delegate must not reset an unrelated technology session.
++    if (invalidatedSession != session) {
++        return;
++    }
+     [self reset];
+     [self sendEventWithName:@"NfcManagerSessionClosed"
+                        body:@{@"error": getErrorMessage(error)}];
+ }
+ 
+-- (void)tagReaderSession:(NFCTagReaderSession *)session didDetectTags:(NSArray<__kindof id<NFCTag>> *)tags
++- (void)tagReaderSession:(NFCTagReaderSession *)detectedSession didDetectTags:(NSArray<__kindof id<NFCTag>> *)tags
+     API_AVAILABLE(ios(13.0)) {
+     NSLog(@"NFCTag didDetectTags");
+-    if (techRequestCallback != nil) {
+-        for (id<NFCTag> tag in tags) {
+-            NSString * tagType = [self getRNTechName:tag];
+-            
+-            for (NSString* requestType in techRequestTypes) {
+-                // here we treat Ndef is a special case, because all specific tech types
+-                // inherites from NFCNDEFTag, so we simply allow it to connect
+-                if ([tagType isEqualToString:requestType] || [requestType isEqualToString:@"Ndef"]) {
+-                    RCTResponseSenderBlock pendingCallback = techRequestCallback;
+-
+-                    [tagSession connectToTag:tag
++    // Ignore tags delivered by a session which is closing or already stale.
++    if (detectedSession != tagSession || techRequestCallback == nil ||
++        tagSessionCancellationCallbacks.count != 0) {
++        return;
++    }
++    RCTResponseSenderBlock pendingCallback = techRequestCallback;
++    for (id<NFCTag> tag in tags) {
++        NSString * tagType = [self getRNTechName:tag];
++
++        for (NSString* requestType in techRequestTypes) {
++            // here we treat Ndef is a special case, because all specific tech types
++            // inherites from NFCNDEFTag, so we simply allow it to connect
++            if ([tagType isEqualToString:requestType] || [requestType isEqualToString:@"Ndef"]) {
++                [detectedSession connectToTag:tag
+                            completionHandler:^(NSError *error) {
+-                        if (error != nil) {
+-                            NSLog(@"NFCTag restarting polling");
+-                            [self->tagSession restartPolling];
+-                            return;
+-                        }
+-                        
+-                        self->techRequestCallback = nil;
+-
+-                        pendingCallback(@[[NSNull null], requestType]);
+-                    }];
+-                    return;
+-                }
++                    // Both identities are required: a late completion from A
++                    // must neither restart B nor consume B's callback.
++                    if (detectedSession != self->tagSession ||
++                        pendingCallback != self->techRequestCallback ||
++                        self->tagSessionCancellationCallbacks.count != 0) {
++                        return;
++                    }
++                    if (error != nil) {
++                        NSLog(@"NFCTag restarting polling");
++                        [detectedSession restartPolling];
++                        return;
++                    }
++
++                    self->techRequestCallback = nil;
++                    pendingCallback(@[[NSNull null], requestType]);
++                }];
++                return;
+             }
+         }
+     }
+ }
+-
+-- (void)tagReaderSession:(NFCTagReaderSession *)session didInvalidateWithError:(NSError *)error
++- (void)tagReaderSession:(NFCTagReaderSession *)invalidatedSession didInvalidateWithError:(NSError *)error
+     API_AVAILABLE(ios(13.0)) {
+     NSLog(@"NFCTag didInvalidateWithError");
++    // An older delegate callback must not reset a newer session.
++    if (invalidatedSession != tagSession) {
++        return;
++    }
++
+     if (techRequestCallback) {
+         techRequestCallback(@[getErrorMessage(error)]);
+         techRequestCallback = nil;
+     }
+ 
++    NSArray<RCTResponseSenderBlock> *cancellationCallbacks = [tagSessionCancellationCallbacks copy];
++    [tagSessionCancellationCallbacks removeAllObjects];
+     [self reset];
+     [self sendEventWithName:@"NfcManagerSessionClosed"
+                        body:@{@"error": getErrorMessage(error)}];
++    for (RCTResponseSenderBlock callback in cancellationCallbacks) {
++        callback(@[]);
++    }
+ }
+ 
+ - (void)tagReaderSessionDidBecomeActive:(NFCTagReaderSession *)session
+@@ -237,6 +260,12 @@ + (BOOL)requiresMainQueueSetup
+ {
+     return YES;
+ }
++
++- (dispatch_queue_t)methodQueue
++{
++    // CoreNFC delivers the delegates and tag connections on the main queue.
++    return dispatch_get_main_queue();
++}
+     
+ RCT_EXPORT_METHOD(getBackgroundNdef: (nonnull RCTResponseSenderBlock)callback)
+ {
+@@ -274,8 +303,11 @@ + (BOOL)requiresMainQueueSetup
+ {
+     if (@available(iOS 11.0, *)) {
+         if (NFCNDEFReaderSession.readingAvailable) {
++            if (tagSessionCancellationCallbacks.count != 0) {
++                [tagSessionCancellationCallbacks addObject:[callback copy]];
++                return;
++            }
+             NSLog(@"NfcManager initialized");
+-            [self reset];
+             callback(@[]);
+             return;
+         }
+@@ -309,7 +341,7 @@ + (BOOL)requiresMainQueueSetup
+ RCT_EXPORT_METHOD(restartTechnologyRequest:(nonnull RCTResponseSenderBlock)callback)
+ {
+     if (@available(iOS 13.0, *)) {
+-        if (tagSession != nil) {
++        if (tagSession != nil && tagSessionCancellationCallbacks.count == 0) {
+             NSLog(@"NfcManager restarting polling");
+             [self->tagSession restartPolling];
+             techRequestCallback = callback;
+@@ -325,9 +357,13 @@ + (BOOL)requiresMainQueueSetup
+ {
+     if (@available(iOS 13.0, *)) {
+         if (tagSession != nil) {
+-            [tagSession invalidateSession];
+-            tagSession = nil;
+-            callback(@[]);
++            // CoreNFC acknowledges invalidateSession before the delegate reports
++            // that the owning session is actually closed.  Hold the callback so
++            // callers cannot open a replacement which an old delegate can reset.
++            [tagSessionCancellationCallbacks addObject:[callback copy]];
++            if ([tagSessionCancellationCallbacks count] == 1) {
++                [tagSession invalidateSession];
++            }
+         } else {
+             callback(@[@"Not even registered", [NSNull null]]);
+         }
+@@ -376,9 +412,10 @@ + (BOOL)requiresMainQueueSetup
+             session = nil;
+             callback(@[]);
+         } else if (tagSession != nil) {
+-            [tagSession invalidateSession];
+-            tagSession = nil;
+-            callback(@[]);
++            [tagSessionCancellationCallbacks addObject:[callback copy]];
++            if ([tagSessionCancellationCallbacks count] == 1) {
++                [tagSession invalidateSession];
++            }
+         } else {
+             callback(@[@"No active session", [NSNull null]]);
+         }
+@@ -393,9 +430,10 @@ + (BOOL)requiresMainQueueSetup
+             session = nil;
+             callback(@[]);
+         } else if (tagSession != nil) {
+-            [tagSession invalidateSessionWithErrorMessage: errorMessage];
+-            tagSession = nil;
+-            callback(@[]);
++            [tagSessionCancellationCallbacks addObject:[callback copy]];
++            if ([tagSessionCancellationCallbacks count] == 1) {
++                [tagSession invalidateSessionWithErrorMessage: errorMessage];
++            }
+         } else {
+             callback(@[@"No active session", [NSNull null]]);
+         }
+diff --git a/node_modules/react-native-nfc-manager/src/NfcManagerAndroid.js b/node_modules/react-native-nfc-manager/src/NfcManagerAndroid.js
+index 6724f6149816df5f7ee9c59fdec0c706d05dce3f..b134bcb948fd69cdd8e79f8132e38c0e53b7c42e 100644
+--- a/node_modules/react-native-nfc-manager/src/NfcManagerAndroid.js
++++ b/node_modules/react-native-nfc-manager/src/NfcManagerAndroid.js
+@@ -20,45 +20,132 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+ class NfcManagerAndroid extends NfcManagerBase {
+   constructor() {
+     super();
+-    this.cleanUpTagRegistration = false;
++    this._requestGeneration = 0;
++    this._ownedRegistration = null;
++    this._registrationBarrier = Promise.resolve();
++    this._cleanupBarrier = Promise.resolve();
++    this._cancelPromise = null;
+   }
+ 
++  _throwIfRequestCancelled = generation => {
++    if (generation !== this._requestGeneration) {
++      throw new Error('NFC request cancelled');
++    }
++  };
++
++  _tearDownOwnedRegistration = (owner, delayMsAndroid) => {
++    if (!owner || owner.teardown) {
++      return owner ? owner.teardown : Promise.resolve();
++    }
++
++    owner.teardown = (async () => {
++      try {
++        await owner.registration;
++      } catch (ex) {
++        if (this._ownedRegistration === owner) {
++          this._ownedRegistration = null;
++        }
++        return;
++      }
++      if (!owner.registered || this._ownedRegistration !== owner) {
++        return;
++      }
++      if (delayMsAndroid > 0) {
++        await delay(delayMsAndroid);
++      }
++      if (this._ownedRegistration !== owner) {
++        return;
++      }
++      await this.unregisterTagEvent();
++      if (this._ownedRegistration === owner) {
++        this._ownedRegistration = null;
++      }
++    })();
++    this._registrationBarrier = owner.teardown.catch(() => {});
++    return owner.teardown;
++  };
++
+   requestTechnology = async (tech, options = {}) => {
++    const generation = this._requestGeneration;
+     try {
+       if (typeof tech === 'string') {
+         tech = [tech];
+       }
+ 
++      await this._cleanupBarrier;
++      await this._registrationBarrier;
++      this._throwIfRequestCancelled(generation);
+       const sessionAvailable = await this._hasTagEventRegistrationAndroid();
++      this._throwIfRequestCancelled(generation);
+ 
+-      // make sure we do register for tag event
++      // Only a registration created by this request may be removed by cancel.
+       if (!sessionAvailable) {
+-        await this.registerTagEvent(options);
+-        this.cleanUpTagRegistration = true;
++        const owner = {registered: false, registration: null, teardown: null};
++        this._ownedRegistration = owner;
++        owner.registration = this.registerTagEvent(options).then(() => {
++          owner.registered = true;
++        });
++        try {
++          await owner.registration;
++          this._throwIfRequestCancelled(generation);
++        } catch (ex) {
++          if (generation !== this._requestGeneration) {
++            await this._tearDownOwnedRegistration(owner, 0);
++          } else if (this._ownedRegistration === owner) {
++            this._ownedRegistration = null;
++          }
++          throw ex;
++        }
+       }
+ 
++      this._throwIfRequestCancelled(generation);
+       return await callNative('requestTechnology', [tech]);
+     } catch (ex) {
+       throw buildNfcExceptionAndroid(ex);
+     }
+   };
+ 
+-  cancelTechnologyRequest = async (options = {}) => {
++  cancelTechnologyRequest = (options = {}) => {
+     const {throwOnError = false, delayMsAndroid = 1000} = options;
+ 
+-    try {
+-      await callNative('cancelTechnologyRequest');
++    // Reentrant/repeated closes belong to the generation already being
++    // cancelled. Do not advance the generation and accidentally fence a
++    // replacement request which is waiting for this same cleanup.
++    if (this._cancelPromise) {
++      return this._cancelPromise;
++    }
+ 
+-      if (this.cleanUpTagRegistration) {
+-        await delay(delayMsAndroid);
+-        await this.unregisterTagEvent();
+-        this.cleanUpTagRegistration = false;
++    this._requestGeneration += 1;
++    const owner = this._ownedRegistration;
++    const previousCleanup = this._cleanupBarrier;
++
++    // Promise callbacks run in a later microtask, so publish the complete
++    // native-cancel + owned-registration barrier before either side effect.
++    const cleanup = previousCleanup.catch(() => {}).then(async () => {
++      let cancelError;
++      const teardown = this._tearDownOwnedRegistration(owner, delayMsAndroid);
++      try {
++        await callNative('cancelTechnologyRequest');
++      } catch (ex) {
++        cancelError = ex;
+       }
+-    } catch (ex) {
+-      if (throwOnError) {
+-        throw buildNfcExceptionAndroid(ex);
++      try {
++        await teardown;
++      } catch (ex) {
++        cancelError = cancelError || ex;
+       }
+-    }
++      if (cancelError && throwOnError) {
++        throw buildNfcExceptionAndroid(cancelError);
++      }
++    });
++    this._cleanupBarrier = cleanup.catch(() => {});
++    this._cancelPromise = cleanup.finally(() => {
++      if (this._cancelPromise === cleanupPromise) {
++        this._cancelPromise = null;
++      }
++    });
++    const cleanupPromise = this._cancelPromise;
++    return cleanupPromise;
+   };
+ 
+   getBackgroundTag = () =>
