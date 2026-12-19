@@ -6,6 +6,14 @@ import schema from './schema';
 import { runRealmMigrations } from './migrations';
 
 export const REALM_FILE = 'keeper.realm';
+export type RealmOpenOptions = {
+  existingOnly?: boolean;
+  isCurrent?: () => boolean;
+  expectedAppId?: string;
+  allowEmpty?: boolean;
+  disallowedAppIds?: readonly string[];
+};
+export type RealmOpenResult = { success: boolean; error?: string; isActive?: () => boolean };
 export type RecoveryCommitObserver = (appId: string, fingerprint: string) => void;
 type TransactionState = { failed: boolean; error?: unknown };
 
@@ -38,6 +46,8 @@ export class RealmDatabase {
 
   public static file = REALM_FILE;
 
+  public static exists = (path: string) => Realm.exists({ path });
+
   public static schemaVersion = 110;
 
   private releaseStaleOpenResults = () => {
@@ -57,8 +67,17 @@ export class RealmDatabase {
    */
   public initializeDatabase = async (
     key: ArrayBuffer | ArrayBufferView | Int8Array,
-    path: string
-  ): Promise<{ success: boolean; error?: string }> => {
+    path: string,
+    {
+      existingOnly = false,
+      isCurrent = () => true,
+      expectedAppId,
+      allowEmpty = false,
+      disallowedAppIds,
+    }: RealmOpenOptions = {}
+  ): Promise<RealmOpenResult> => {
+    if (!isCurrent())
+      return { success: false, error: 'Account changed before database initialization' };
     const generation = ++this.openGeneration;
     this.pendingOpenGeneration = generation;
     const requestedPath = path || RealmDatabase.file;
@@ -73,6 +92,8 @@ export class RealmDatabase {
     };
     let opened: Realm;
     try {
+      if (existingOnly && !Realm.exists({ path: requestedPath }))
+        throw new Error('Saved database is unavailable');
       opened = await Realm.open(realmConfig);
     } catch (err) {
       if (generation !== this.openGeneration)
@@ -84,19 +105,45 @@ export class RealmDatabase {
       return { success: false, error: err.toString() };
     }
 
-    if (generation !== this.openGeneration) {
+    if (generation !== this.openGeneration || !isCurrent()) {
+      if (generation === this.openGeneration) this.pendingOpenGeneration = null;
       this.staleOpenedRealms.add(opened);
       this.releaseStaleOpenResults();
       return { success: false, error: 'Account changed during database initialization' };
     }
 
+    if (existingOnly || disallowedAppIds) {
+      let valid = false;
+      try {
+        const owners = opened.objects<{ id: string }>(RealmSchema.KeeperApp);
+        valid =
+          owners.length === 0
+            ? allowEmpty
+            : owners.length === 1 &&
+              !!owners[0].id &&
+              (!expectedAppId || owners[0].id === expectedAppId) &&
+            !disallowedAppIds?.includes(owners[0].id);
+      } catch {
+        // An unreadable owner is handled like a mismatched owner.
+      }
+      if (!valid) {
+        this.pendingOpenGeneration = null;
+        this.staleOpenedRealms.add(opened);
+        this.releaseStaleOpenResults();
+        return { success: false, error: 'Saved database owner does not match' };
+      }
+    }
     const previous = this.realm;
     this.realm = opened;
     RealmDatabase.file = requestedPath;
     this.pendingOpenGeneration = null;
     if (previous && previous !== opened && !previous.isClosed) previous.close();
     this.releaseStaleOpenResults();
-    return { success: true };
+    return {
+      success: true,
+      isActive: () =>
+        this.realm === opened && generation === this.openGeneration && !opened.isClosed,
+    };
   };
 
   /**

@@ -1,7 +1,7 @@
 import { changesBackedUpRecovery, isBackedUpSchema } from 'src/services/backup/localMutation';
 import { RealmSchema } from './enum';
 import realm from './realm';
-import type { RecoveryCommitObserver } from './realm';
+import type { RealmOpenOptions, RealmOpenResult, RecoveryCommitObserver } from './realm';
 
 let recoveryMutationObserver: () => void = () => undefined;
 const setRecoveryMutationObserver = (observer: () => void) => {
@@ -23,10 +23,11 @@ const notifyRecoveryUpdate = (schema: RealmSchema, object: any, updateProps: any
  */
 const initializeRealm = async (
   key: ArrayBuffer | ArrayBufferView | Int8Array,
-  path: string
-): Promise<{ success: boolean; error?: string }> => {
+  path: string,
+  options?: RealmOpenOptions
+): Promise<RealmOpenResult> => {
   console.log('[Realm]: Database initialising...');
-  return realm.initializeDatabase(key, path);
+  return realm.initializeDatabase(key, path, options);
 };
 
 /**

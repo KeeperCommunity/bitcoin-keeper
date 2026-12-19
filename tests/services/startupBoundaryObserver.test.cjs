@@ -56,12 +56,18 @@ function helper(options = {}) {
   });
   return { ...c.exports, records, platform };
 }
-function functions(file, names) {
+function declarations(file, names) {
   const text = fs.readFileSync(path.join(root, file), 'utf8');
   const tree = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  const nodes = tree.statements.filter(
-    (n) => ts.isFunctionDeclaration(n) && names.includes(n.name?.text)
-  );
+  const nodes = tree.statements.filter((node) => {
+    if (ts.isFunctionDeclaration(node)) return names.includes(node.name?.text);
+    return (
+      ts.isVariableStatement(node) &&
+      node.declarationList.declarations.some((declaration) =>
+        names.includes(declaration.name.getText(tree))
+      )
+    );
+  });
   assert.equal(nodes.length, names.length);
   return nodes.map((n) => n.getText(tree)).join('\n');
 }
@@ -165,11 +171,17 @@ async function fixture({ bootstrapped = true, initialMetrics = metrics, throws =
     return React.createElement('Probe');
   }
   const c = compile(
-    `${functions('App.tsx', ['AndroidProvider', 'App', 'AppWrapper'])}\nexports.Root = AppWrapper;`,
+    `${declarations('App.tsx', [
+      'AndroidProvider',
+      'TrialDeviceProvider',
+      'App',
+      'AppWrapper',
+    ])}\nexports.Root = AppWrapper;`,
     {
       React,
       useEffect: React.useEffect,
       Platform: h.platform,
+      NativeModules: {},
       observeStartupBoundary: h.observeStartupBoundary,
       withStartupBoundary: h.withStartupBoundary,
       HCESessionProvider: native.Provider,
@@ -393,7 +405,11 @@ test('a descendant render failure records released HCE children without claiming
     await Renderer.act(async () => h.instance.unmount());
   }));
 
-function credentialEffect(h, result, { stale = false, throwNavigation = false } = {}) {
+function credentialEffect(
+  h,
+  result,
+  { stale = false, throwNavigation = false, startupAllowed = true } = {}
+) {
   const file = 'src/screens/Splash/SplashScreen.tsx';
   const source = ts.createSourceFile(
     file,
@@ -414,13 +430,14 @@ function credentialEffect(h, result, { stale = false, throwNavigation = false } 
   }
   visit(source);
   assert.equal(found.length, 1);
-  assert.equal(found[0].arguments[1].getText(source), '[attempt, navigation]');
+  assert.equal(found[0].arguments[1].getText(source), '[attempt, navigation, startupAllowed]');
   const calls = [],
     routes = [],
     failures = [],
     states = [];
   const c = compile(`exports.run = (${found[0].arguments[0].getText(source)});`, {
     readPending: { current: false },
+    startupAllowed,
     observeStartupBoundary: h.observeStartupBoundary,
     observeStartupFailure: () => {},
     SecureStore: {
@@ -498,6 +515,18 @@ test('actual credential effect preserves one native probe, rejection handling an
       'PRIVATE_SENTINEL'
     )
   );
+});
+
+test('actual credential effect blocks startup before probing credentials or navigating', async () => {
+  const h = helper();
+  const blocked = credentialEffect(h, Promise.resolve(false), { startupAllowed: false });
+  await new Promise(setImmediate);
+  assert.deepEqual(names(h), []);
+  assert.deepEqual(blocked.calls, []);
+  assert.deepEqual(blocked.routes, []);
+  assert.deepEqual(blocked.failures, []);
+  assert.deepEqual(blocked.states, [true]);
+  blocked.cleanup();
 });
 
 function nativeEmitter(platform) {

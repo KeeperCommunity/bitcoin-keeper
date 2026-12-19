@@ -42,7 +42,7 @@ function QRScanner({ onScanCompleted, hideCamera = false }: ScanProps & { hideCa
   );
 
   useEffect(() => {
-    if (!hasPermission) requestPermission();
+    if (!hasPermission) requestPermission().catch(() => false);
   }, []);
 
   return session !== null && !hideCamera ? (

@@ -3,17 +3,16 @@ import Text from 'src/components/KeeperText';
 import { Box, useColorMode } from '@gluestack-ui/themed-native-base';
 import DeleteIcon from 'src/assets/images/deleteBlack.svg';
 import { CommonActions, useNavigation } from '@react-navigation/native';
-import React, { useContext, useEffect, useState } from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 import { hp, wp } from 'src/constants/responsive';
-import { useAppDispatch, useAppSelector } from 'src/store/hooks';
+import { useAppSelector } from 'src/store/hooks';
 import CVVInputsView from 'src/components/HealthCheck/CVVInputsView';
 import KeeperModal from 'src/components/KeeperModal';
 import KeyPadView from 'src/components/AppNumPad/KeyPadView';
 import LoginMethod from 'src/models/enums/LoginMethod';
 import ReactNativeBiometrics from 'react-native-biometrics';
 import { RKInteractionMode, SignerType, SigningMode } from 'src/services/wallets/enums';
-import { credsAuthenticated } from 'src/store/reducers/login';
-import { hash512 } from 'src/utils/service-utilities/encryption';
+import { currentBackupAccountSession } from 'src/services/backup/transport';
 import { Signer, VaultSigner } from 'src/services/wallets/interfaces/vault';
 import * as SecureStore from 'src/storage/secure-store';
 import Buttons from 'src/components/Buttons';
@@ -278,46 +277,64 @@ function KruxContent({ isMultisig }) {
   );
 }
 
-function PasswordEnter({ signTransaction, setPasswordModal }) {
+function PasswordEnter({ signTransaction }) {
   const { colorMode } = useColorMode();
-  const { pinHash } = useAppSelector((state) => state.storage);
   const loginMethod = useAppSelector((state) => state.settings.loginMethod);
   const appId = useAppSelector((state) => state.storage.appId);
-  const dispatch = useAppDispatch();
   const { inProgress, start } = useAsync();
   const [password, setPassword] = useState('');
 
-  useEffect(() => {
-    biometricAuth();
-    return () => {
-      dispatch(credsAuthenticated(false));
-    };
-  }, []);
+  const origin = useRef({ appId, session: currentBackupAccountSession() }).current;
+  const auth = useRef({ active: false, pending: false, complete: false }).current;
+  const isCurrent = () =>
+    auth.active && origin.appId === appId && origin.session === currentBackupAccountSession();
 
+  const biometricChallenge = useRef<SecureStore.BiometricChallenge | undefined>(undefined);
   const biometricAuth = async () => {
-    if (loginMethod === LoginMethod.BIOMETRIC) {
-      try {
-        setPasswordModal(false);
-        setTimeout(async () => {
-          const { success, signature } = await RNBiometrics.createSignature({
-            promptMessage: 'Authenticate',
-            payload: appId,
-            cancelButtonText: 'Use PIN',
-          });
-          if (success) {
-            const res = await SecureStore.verifyBiometricAuth(signature, appId);
-            if (res.success) {
-              signTransaction();
-            } else {
-              Alert.alert('Invalid auth. Try again!');
-            }
-          }
-        }, 200);
-      } catch (error) {
-        console.log(error);
+    if (!isCurrent() || auth.pending || auth.complete) return;
+    auth.pending = true;
+    try {
+      const challenge = await SecureStore.beginBiometricChallenge(appId, 'sign-transaction');
+      biometricChallenge.current = challenge;
+      if (!challenge || !isCurrent()) return;
+      const { success, signature } = await RNBiometrics.createSignature({
+        promptMessage: 'Authenticate',
+        payload: challenge.payload,
+        cancelButtonText: 'Use PIN',
+      });
+      if (!success || !isCurrent()) return;
+      const verified = await SecureStore.verifySelectedBiometric(
+        signature,
+        appId,
+        challenge,
+        'sign-transaction'
+      );
+      if (!isCurrent() || auth.complete) return;
+      if (!verified) {
+        Alert.alert('Invalid auth. Try again!');
+        return;
       }
+      auth.complete = true;
+      await signTransaction();
+    } catch {
+      if (isCurrent()) Alert.alert('Invalid auth. Try again!');
+    } finally {
+      SecureStore.cancelBiometricChallenge(biometricChallenge.current);
+      biometricChallenge.current = undefined;
+      auth.pending = false;
     }
   };
+
+  useEffect(() => {
+    auth.active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    if (loginMethod === LoginMethod.BIOMETRIC) timer = setTimeout(biometricAuth, 200);
+    return () => {
+      auth.active = false;
+      SecureStore.cancelBiometricChallenge(biometricChallenge.current);
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
 
   const onPressNumber = (text) => {
     let tmpPasscode = password;
@@ -334,13 +351,24 @@ function PasswordEnter({ signTransaction, setPasswordModal }) {
 
   const onDeletePressed = () => setPassword(password.slice(0, password.length - 1));
 
-  const primaryCallback = () =>
+  const primaryCallback = () => {
+    if (!isCurrent() || auth.pending || auth.complete || password.length !== 4) return;
+    auth.pending = true;
     start(async () => {
-      const currentPinHash = hash512(password);
-      if (currentPinHash === pinHash) {
+      try {
+        const verified = await SecureStore.verifySelectedPin(password, appId);
+        if (!isCurrent() || auth.complete) return;
+        if (!verified) {
+          Alert.alert('Incorrect password. Try again!');
+          return;
+        }
+        auth.complete = true;
         await signTransaction();
-      } else Alert.alert('Incorrect password. Try again!');
+      } finally {
+        auth.pending = false;
+      }
     });
+  };
 
   return (
     <Box width={hp(280)}>
@@ -364,6 +392,7 @@ function PasswordEnter({ signTransaction, setPasswordModal }) {
             primaryCallback={primaryCallback}
             primaryText="Confirm"
             primaryLoading={inProgress}
+            primaryDisable={password.length !== 4 || inProgress}
           />
         </Box>
       </Box>
@@ -1042,12 +1071,7 @@ function SignerModals({
               subTitle=""
               textColor={`${colorMode}.textGreen`}
               subTitleColor={`${colorMode}.modalSubtitleBlack`}
-              Content={() => (
-                <PasswordEnter
-                  signTransaction={signTransaction}
-                  setPasswordModal={setPassportModal}
-                />
-              )}
+              Content={() => <PasswordEnter signTransaction={signTransaction} />}
             />
           );
         }

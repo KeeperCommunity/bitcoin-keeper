@@ -1,4 +1,4 @@
-import React, { useContext, useEffect, useState } from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 import { Box, ScrollView, useColorMode } from '@gluestack-ui/themed-native-base';
 import ReactNativeBiometrics from 'react-native-biometrics';
 import ScreenWrapper from 'src/components/ScreenWrapper';
@@ -6,6 +6,8 @@ import OptionCard from 'src/components/OptionCard';
 import { LocalizationContext } from 'src/context/Localization/LocContext';
 import Switch from 'src/components/Switch/Switch';
 import { useAppDispatch, useAppSelector } from 'src/store/hooks';
+import { captureCredentialMutation } from 'src/storage/secure-store';
+import { currentBackupAccountSession } from 'src/services/backup/transport';
 import LoginMethod from 'src/models/enums/LoginMethod';
 import { changeAuthCred, changeLoginMethod } from 'src/store/sagaActions/login';
 import ToastErrorIcon from 'src/assets/images/toast_error.svg';
@@ -266,21 +268,32 @@ function PrivacyAndDisplay({ route }) {
     Linking.openSettings();
   };
 
+  const selectedAppId = useAppSelector((state) => state.storage.appId);
+  const enrollmentPending = useRef(false);
   const onChangeLoginMethod = async () => {
+    if (enrollmentPending.current) return;
+    enrollmentPending.current = true;
+    const session = currentBackupAccountSession();
+    const isCurrent = () => session === currentBackupAccountSession();
     try {
       const { available } = await RNBiometrics.isSensorAvailable();
+      if (!isCurrent()) return;
       if (available) {
         if (loginMethod === LoginMethod.PIN) {
-          const { keysExist } = await RNBiometrics.biometricKeysExist();
-          if (keysExist) {
-            await RNBiometrics.deleteKeys();
-          }
+          const origin = await captureCredentialMutation(selectedAppId || undefined);
+          if (!origin || !isCurrent()) return;
           const { success } = await RNBiometrics.simplePrompt({
             promptMessage: errorText.confirmIdentity,
           });
+          if (!isCurrent()) return;
           if (success) {
+            const { keysExist } = await RNBiometrics.biometricKeysExist();
+            if (!isCurrent()) return;
+            if (keysExist) await RNBiometrics.deleteKeys();
+            if (!isCurrent()) return;
             const { publicKey } = await RNBiometrics.createKeys();
-            dispatch(changeLoginMethod(LoginMethod.BIOMETRIC, publicKey));
+            if (!isCurrent()) return;
+            dispatch(changeLoginMethod(LoginMethod.BIOMETRIC, publicKey, origin));
           }
         } else {
           dispatch(changeLoginMethod(LoginMethod.PIN));
@@ -290,8 +303,11 @@ function PrivacyAndDisplay({ route }) {
         showToast(errorText.biometricNotEnabled, <ToastErrorIcon />);
       }
     } catch (error) {
+      if (!isCurrent()) return;
       console.log(error);
       setSensorAvailable(false);
+    } finally {
+      enrollmentPending.current = false;
     }
   };
 

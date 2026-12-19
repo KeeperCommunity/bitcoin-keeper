@@ -11,6 +11,10 @@ import Buttons from 'src/components/Buttons';
 
 const mockDispatch = jest.fn();
 const mockCreateSignature = jest.fn();
+const mockBeginBiometricChallenge = jest.fn();
+const mockCancelBiometricChallenge = jest.fn();
+type PinResult = 'verified' | 'incorrect' | 'unavailable';
+const mockCheckSelectedPin = jest.fn<Promise<PinResult>, [string, string]>();
 let mockBackupSession = 0;
 const mockState = {
   login: {
@@ -18,6 +22,7 @@ const mockState = {
     authenticationFailed: false,
     isAuthenticated: false,
     credsAuthenticatedError: '',
+    pendingSetupResume: null as 'new' | 'restore' | 'forgot' | null,
   },
   settings: { loginMethod: 'PIN' },
   account: { allAccounts: [], biometricEnabledAppId: null as string | null },
@@ -31,6 +36,13 @@ jest.mock('src/store/hooks', () => ({
 }));
 jest.mock('src/services/backup/transport', () => ({
   currentBackupAccountSession: () => mockBackupSession,
+}));
+jest.mock('src/storage/secure-store', () => ({
+  checkSelectedPin: (pin: string, appId: string) => mockCheckSelectedPin(pin, appId),
+  verifySelectedBiometric: jest.fn(),
+  beginBiometricChallenge: (...args: unknown[]) => mockBeginBiometricChallenge(...args),
+  cancelBiometricChallenge: (...args: unknown[]) => mockCancelBiometricChallenge(...args),
+  captureCredentialMutation: jest.fn(),
 }));
 jest.mock('src/context/Localization/LocContext', () => ({
   LocalizationContext: require('react').createContext({
@@ -104,9 +116,15 @@ beforeEach(() => {
   jest.useFakeTimers();
   mockDispatch.mockClear();
   mockCreateSignature.mockReset();
+  mockBeginBiometricChallenge.mockReset().mockImplementation(async (appId: string) => ({
+    payload: `disposable-challenge:${appId}`,
+  }));
+  mockCancelBiometricChallenge.mockClear();
+  mockCheckSelectedPin.mockReset().mockImplementation(() => new Promise(() => {}));
   mockState.login.isAuthenticated = false;
   mockState.login.authenticationFailed = false;
   mockState.login.credsAuthenticatedError = '';
+  mockState.login.pendingSetupResume = null;
   mockState.storage.failedAttempts = 0;
   mockState.storage.lastLoginFailedAt = 0;
   mockBackupSession = 0;
@@ -124,7 +142,7 @@ afterEach(() => {
 describe('biometric login callback lifetime', () => {
   let timers: jest.SpyInstance;
   const navigation = { replace: jest.fn() };
-  const route = { params: {} };
+  const route = { params: { relogin: false } };
   const authCalls = () =>
     mockDispatch.mock.calls.filter(([action]) => action.type === 'CREDS_AUTH');
   const startPrompt = () => {
@@ -158,12 +176,25 @@ describe('biometric login callback lifetime', () => {
       await startPrompt();
     });
     expect(authCalls()).toHaveLength(1);
+    const challenge = await mockBeginBiometricChallenge.mock.results[0].value;
+    expect(mockBeginBiometricChallenge).toHaveBeenCalledWith('disposable-test', 'login');
+    expect(mockCreateSignature.mock.calls[0][0].payload).toBe(challenge.payload);
     expect(authCalls()[0][0].payload).toEqual({
       passcode: 'synthetic-signature',
       method: 'BIOMETRIC',
       reLogin: false,
       appId: 'disposable-test',
+      biometricChallenge: challenge,
     });
+  });
+
+  test('an unavailable challenge never invokes native biometrics and preserves PIN fallback', async () => {
+    mockBeginBiometricChallenge.mockResolvedValue(undefined);
+    await act(async () => jest.advanceTimersByTime(200));
+    expect(mockCreateSignature).not.toHaveBeenCalled();
+    expect(authCalls()).toHaveLength(0);
+    enter('1111');
+    expect(screen.root.findByType(Buttons).props.primaryDisable).toBe(false);
   });
 
   test('failed biometric authentication keeps PIN fallback without another automatic prompt', async () => {
@@ -212,6 +243,9 @@ describe('biometric login callback lifetime', () => {
     mockBackupSession += 2;
     await act(async () => complete({ success: true, signature: 'stale-synthetic-signature' }));
     expect(authCalls()).toHaveLength(0);
+    expect(mockCancelBiometricChallenge).toHaveBeenCalledWith(
+      await mockBeginBiometricChallenge.mock.results[0].value
+    );
   });
 
   test('a batched session change cancels the queued prompt before invoking native biometrics', async () => {
@@ -230,7 +264,10 @@ describe('biometric login callback lifetime', () => {
     });
     await act(async () => jest.advanceTimersByTime(200));
     expect(mockCreateSignature).toHaveBeenCalledTimes(2);
-    expect(mockCreateSignature.mock.calls[1][0].payload).toBe('other-disposable-account');
+    expect(mockBeginBiometricChallenge.mock.calls[1][0]).toBe('other-disposable-account');
+    expect(mockCreateSignature.mock.calls[1][0].payload).toBe(
+      'disposable-challenge:other-disposable-account'
+    );
   });
 
   test('a completed cooldown permits one new automatic prompt', async () => {
@@ -268,7 +305,7 @@ describe('biometric login callback lifetime', () => {
           })
       );
       let pending: Promise<void> = Promise.resolve();
-      act(() => {
+      await act(async () => {
         pending = startPrompt();
       });
       expect(mockCreateSignature).toHaveBeenCalledTimes(1);
@@ -289,6 +326,23 @@ describe('biometric login callback lifetime', () => {
   );
 });
 
+test.each([
+  ['new', { name: 'NewKeeperApp' }],
+  ['restore', { name: 'EnterSeedScreen', params: { isForgot: false } }],
+  ['forgot', { name: 'EnterSeedScreen', params: { isForgot: true } }],
+] as const)('resuming %s opens its completion route even if the previous account is still rendered', async (mode, destination) => {
+  const navigation = { replace: jest.fn(), reset: jest.fn() };
+  const route = { params: {} };
+  mount(<LoginScreen navigation={navigation} route={route} />);
+  await act(async () => {
+    mockState.login.pendingSetupResume = mode;
+    mockState.login.isAuthenticated = true;
+    screen.update(<LoginScreen navigation={navigation} route={route} />);
+  });
+  expect(navigation.reset).toHaveBeenCalledWith({ index: 0, routes: [destination] });
+  expect(navigation.replace).not.toHaveBeenCalled();
+});
+
 describe('PIN entry under batched rapid taps', () => {
   test('successful local authentication enters the app without a second tap', async () => {
     const navigation = { replace: jest.fn() };
@@ -303,6 +357,57 @@ describe('PIN entry under batched rapid taps', () => {
       screen.update(<LoginScreen navigation={navigation} route={route} />);
     });
     expect(navigation.replace).toHaveBeenCalledTimes(1);
+  });
+
+  test('three failed PIN attempts record a cooldown', () => {
+    const navigation = {};
+    const route = { params: {} };
+    const login = () => <LoginScreen navigation={navigation} route={route} />;
+    const actions = (type: string) => mockDispatch.mock.calls.filter(([a]) => a.type === type);
+    mount(login());
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      act(() => {
+        mockState.login.authenticationFailed = false;
+        mockState.login.credsAuthenticatedError = '';
+        screen.update(login());
+      });
+      enter('1111');
+      act(() => screen.root.findByType(Buttons).props.primaryCallback());
+      expect(actions('CREDS_AUTH')).toHaveLength(attempt);
+      act(() => {
+        mockState.login.authenticationFailed = true;
+        mockState.login.credsAuthenticatedError = 'Incorrect Passcode';
+        screen.update(login());
+      });
+      expect(actions('storage/increasePinFailAttempts')).toHaveLength(attempt === 3 ? 1 : 0);
+    }
+  });
+
+  test('a persisted cooldown prevents submission of an already entered PIN until expiry', () => {
+    const navigation = {};
+    const route = { params: {} };
+    const login = () => <LoginScreen navigation={navigation} route={route} />;
+    const proceed = () => screen.root.findByType(Buttons).props;
+    const authCalls = () => mockDispatch.mock.calls.filter(([a]) => a.type === 'CREDS_AUTH');
+    mount(login());
+    enter('1111');
+    act(() => {
+      mockState.storage.failedAttempts = 1;
+      mockState.storage.lastLoginFailedAt = Date.now();
+      screen.update(login());
+    });
+    expect(keypad().disabled).toBe(true);
+    expect(proceed().primaryDisable).toBe(true);
+    act(() => proceed().primaryCallback());
+    expect(authCalls()).toHaveLength(0);
+    act(() => jest.advanceTimersByTime(299_999));
+    expect(proceed().primaryDisable).toBe(true);
+    act(() => jest.advanceTimersByTime(1));
+    expect(keypad().disabled).toBe(false);
+    expect(proceed().primaryDisable).toBe(false);
+    act(() => proceed().primaryCallback());
+    expect(authCalls()).toHaveLength(1);
   });
 
   test('login keeps every digit, caps at four and deletes in order', () => {
@@ -346,7 +451,7 @@ describe('PIN entry under batched rapid taps', () => {
     expect(button.props.primaryText).toBe('Proceed');
     expect(nativeButton().props.disabled).toBe(true);
     act(() => nativeButton().props.onPress());
-    expect(mockDispatch).not.toHaveBeenCalled();
+    expect(mockCheckSelectedPin).not.toHaveBeenCalled();
     enter('123');
     expect(screen.root.findByType(Buttons)).toBe(button);
     expect(nativeButton().props.disabled).toBe(true);
@@ -355,10 +460,107 @@ describe('PIN entry under batched rapid taps', () => {
     expect(screen.root.findByType(Buttons)).toBe(button);
     expect(nativeButton().props.disabled).toBe(false);
     act(() => nativeButton().props.onPress());
-    expect(mockDispatch).toHaveBeenCalledTimes(1);
-    expect(mockDispatch.mock.calls[0][0].payload.passcode).toBe('1234');
+    expect(mockCheckSelectedPin).toHaveBeenCalledTimes(1);
+    expect(mockCheckSelectedPin).toHaveBeenCalledWith('1234', mockState.storage.appId);
+    expect(mockDispatch).not.toHaveBeenCalled();
     expect(nativeButton().props.disabled).toBe(true);
     erase(2);
     expect(screen.root.findByType(PinInputsView).props.passCode).toBe('12');
   });
+
+  test('concurrent confirmation taps publish one success for the original entered PIN', async () => {
+    let complete!: (result: PinResult) => void;
+    mockCheckSelectedPin.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          complete = resolve;
+        })
+    );
+    const onSuccess = jest.fn();
+    const close = jest.fn();
+    mount(<PasscodeVerify useBiometrics={false} onSuccess={onSuccess} close={close} />);
+    enter('1111');
+    const submit = screen.root.findByType(Buttons).props.primaryCallback;
+    act(() => {
+      submit();
+      submit();
+    });
+    expect(mockCheckSelectedPin).toHaveBeenCalledTimes(1);
+    await act(async () => complete('verified'));
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+    expect(onSuccess).toHaveBeenCalledWith('1111');
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(mockDispatch).not.toHaveBeenCalled();
+  });
+
+  test('a late modal result cannot complete after an A to B to A switch', async () => {
+    let complete!: (result: PinResult) => void;
+    mockCheckSelectedPin.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          complete = resolve;
+        })
+    );
+    const onSuccess = jest.fn();
+    const close = jest.fn();
+    mount(<PasscodeVerify useBiometrics={false} onSuccess={onSuccess} close={close} />);
+    enter('1111');
+    act(() => {
+      screen.root.findByType(Buttons).props.primaryCallback();
+    });
+    expect(mockCheckSelectedPin).toHaveBeenCalledTimes(1);
+    mockBackupSession += 2;
+    await act(async () => complete('verified'));
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  test('modal PIN failures keep the two-second retry delay and record aggregate attempts', async () => {
+    mockCheckSelectedPin.mockResolvedValue('incorrect');
+    mount(<PasscodeVerify useBiometrics={false} />);
+    const proceed = () => screen.root.findByType(Buttons).props;
+    const submit = async () => act(async () => proceed().primaryCallback());
+    const failed = () =>
+      mockDispatch.mock.calls.filter(([a]) => a.type === 'storage/increasePinFailAttempts');
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      enter('1111');
+      await submit();
+      expect(mockCheckSelectedPin).toHaveBeenCalledTimes(attempt);
+      expect(failed()).toHaveLength(attempt === 3 ? 1 : 0);
+      if (attempt < 3) {
+        enter('1111');
+        act(() => jest.advanceTimersByTime(1999));
+        expect(proceed().primaryDisable).toBe(true);
+        await submit();
+        expect(mockCheckSelectedPin).toHaveBeenCalledTimes(attempt);
+        act(() => jest.advanceTimersByTime(1));
+        expect(proceed().primaryDisable).toBe(false);
+      }
+    }
+  });
+
+  test.each(['incorrect', 'unavailable'] as const)(
+    'forced modal handles credential result %s',
+    async (result) => {
+      mockCheckSelectedPin.mockResolvedValue(result);
+      const onSuccess = jest.fn();
+      const onForceSuccess = jest.fn();
+      const close = jest.fn();
+      mount(
+        <PasscodeVerify
+          forcedMode
+          onSuccess={onSuccess}
+          onForceSuccess={onForceSuccess}
+          close={close}
+          useBiometrics={false}
+        />
+      );
+      enter('1111');
+      await act(async () => screen.root.findByType(Buttons).props.primaryCallback());
+      expect(onSuccess).not.toHaveBeenCalled();
+      const forced = result === 'incorrect' ? 1 : 0;
+      expect(onForceSuccess).toHaveBeenCalledTimes(forced);
+      expect(close).toHaveBeenCalledTimes(forced);
+    }
+  );
 });

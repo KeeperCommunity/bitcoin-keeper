@@ -1,108 +1,770 @@
 import * as Keychain from 'react-native-keychain';
+import { Buffer } from 'buffer';
 import NodeRSA from 'node-rsa';
 import { currentBackupAccountSession } from 'src/services/backup/transport';
-import { updatePasscodeHash } from 'src/store/reducers/account';
-import type { Account } from 'src/store/reducers/account';
-import config from '../utils/service-utilities/config';
+import type { Account, TempDetails } from 'src/store/reducers/account';
 import { store as reduxStore } from 'src/store/store';
+import config from '../utils/service-utilities/config';
+import { isStagedSetup, readPersistedLegacySetup, readPersistedSetupIntent, sameSetupIntent, type SetupIntent } from './setupIntent';
+import {
+  credentialFingerprint,
+  generateRealmKey,
+  isAppPin,
+  isBiometricPublicKey,
+  isLegacyCredential,
+  isRealmKey,
+  matchesPin,
+  newCredential,
+  parseCredential,
+  realmKey,
+  type CredentialRecord,
+} from './credential-record';
 import {
   reportStartupFailure,
   StartupFailureObserver,
   StartupFailurePhase,
 } from './startup-failure-observer';
 
-// One process-local tail covers only the two credential read/modify/write operations.
-// It does not claim native durability or cross-process exclusion.
-let credentialWrite = Promise.resolve();
-const runCredentialWrite = <T>(work: () => Promise<T>): Promise<T> => {
-  const result = credentialWrite.then(work);
-  credentialWrite = result.then(() => undefined, () => undefined);
+export { generateRealmKey, generateSetupId } from './credential-record';
+
+type PendingOwner = TempDetails;
+type Target = {
+  service: string | undefined;
+  account?: Account;
+  pending?: PendingOwner;
+};
+type NativeCredential = {
+  username: string;
+  password: string;
+  storage?: string;
+  service?: string;
+};
+type Snapshot = { raw: NativeCredential; record: CredentialRecord; revision: number };
+
+// One process-local queue bounds concurrent work and orders authentication with
+// read/modify/write operations. Existing native record replacement is value-only.
+let credentialQueue = Promise.resolve();
+let queued = 0;
+const MAX_QUEUED = 6;
+const MAX_ACCOUNTS = 10; // Matches the supported account count in MultiUserScreen.
+const revisions = new Map<string | undefined, number>();
+const unavailable = () => new Error('Saved credential is unavailable');
+class IncorrectPinError extends Error {
+  constructor() {
+    super('Incorrect Passcode');
+  }
+}
+const duplicatePin = 'Passcode already exists';
+const runCredentialWork = <T>(work: () => Promise<T>): Promise<T> => {
+  if (queued >= MAX_QUEUED) return Promise.reject(unavailable());
+  queued += 1;
+  const result = credentialQueue.then(work);
+  const release = () => {
+    queued -= 1;
+  };
+  credentialQueue = result.then(release, release);
   return result;
 };
 
-export const store = async (hash: string, enc_key: string, identifier: string) => {
+const serviceFor = (identifier: string) => (identifier === '' ? undefined : identifier);
+const read = async (service: Target['service']) => {
+  try {
+    return await Keychain.getGenericPassword({ service });
+  } catch {
+    throw unavailable();
+  }
+};
+const same = (actual: NativeCredential | false, expected: NativeCredential | false) =>
+  actual === false || expected === false
+    ? actual === expected
+    : actual.username === expected.username &&
+      actual.password === expected.password &&
+      (expected.storage === undefined || actual.storage === expected.storage) &&
+      (expected.service === undefined || actual.service === expected.service);
+const revisionFor = (service: Target['service']) => revisions.get(service) ?? 0;
+
+const captureScope = () => {
   const session = currentBackupAccountSession();
-  return runCredentialWrite(async () => {
-    try {
-      if (typeof identifier !== 'string') return false;
-      const initial = reduxStore.getState();
-      const selectedAppId = initial.storage.appId;
-      const allAccounts = initial.account.allAccounts;
-      const owner = allAccounts.find((account) => account.accountIdentifier === identifier);
-      if (owner && owner.appId !== selectedAppId) return false;
-      const isCurrent = (expectedHash = owner?.hash) => {
-        const state = reduxStore.getState();
-        const current = state.account.allAccounts.find((account) => account.accountIdentifier === identifier);
-        return session === currentBackupAccountSession() && state.storage.appId === selectedAppId &&
-          (owner ? current?.appId === owner.appId && current?.realmId === owner.realmId &&
-            current?.hash === expectedHash : !current);
-      };
-      // Keep the existing cross-account PIN uniqueness check.
-      for (const account of allAccounts) {
-        const credentials = await Keychain.getGenericPassword({
-          service: account.accountIdentifier === '' ? undefined : account.accountIdentifier,
-        });
-        if (!isCurrent()) return false;
-        if (credentials && hash === JSON.parse(credentials.password).hash) return 'Passcode already exists';
-      }
-      const service = identifier === '' ? undefined : identifier;
-      const previous = await Keychain.getGenericPassword({ service });
-      if (!isCurrent() || (previous && !owner)) return false;
-      const username = previous ? previous.username : config.ENC_KEY_STORAGE_IDENTIFIER;
-      const result = await Keychain.setGenericPassword(username, JSON.stringify({ hash, enc_key }), {
-        service,
-        accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED,
-        keeperPreserveExisting: true,
-      });
-      if (!result) return false;
-      const readback = await Keychain.getGenericPassword({ service });
-      if (!readback || readback.username !== username) return false;
-      const saved = JSON.parse(readback.password);
-      if (saved.hash !== hash || saved.enc_key !== enc_key) return false;
-      if (owner) {
-        // A confirmed write belongs to its captured owner even after switching to B.
-        // Reconcile only unchanged A metadata; never select A or create an account.
-        const current = reduxStore.getState().account.allAccounts.find((account) =>
-          account.appId === owner.appId && account.accountIdentifier === identifier);
-        if (!current || current.realmId !== owner.realmId || current.hash !== owner.hash) return false;
-        reduxStore.dispatch(updatePasscodeHash({ newHash: hash, appId: owner.appId }));
-      }
-      return isCurrent(hash);
-    } catch (error) {
-      return false;
-    }
+  const initial = reduxStore.getState();
+  const selected = initial.storage.appId;
+  const { allAccounts, tempDetails } = initial.account;
+  if (!Array.isArray(allAccounts) || allAccounts.length > MAX_ACCOUNTS) throw unavailable();
+
+  const services = new Set<string | undefined>();
+  const appIds = new Set<string>();
+  const realmIds = new Set<string>();
+  const validateOwner = ({ accountIdentifier, realmId }: PendingOwner) => {
+    if (
+      typeof accountIdentifier !== 'string' ||
+      typeof realmId !== 'string' ||
+      !realmId ||
+      services.has(serviceFor(accountIdentifier)) ||
+      realmIds.has(realmId)
+    )
+      throw unavailable();
+    services.add(serviceFor(accountIdentifier));
+    realmIds.add(realmId);
+  };
+  const accounts: Target[] = allAccounts.map((account) => {
+    validateOwner(account);
+    if (typeof account.appId !== 'string' || !account.appId || appIds.has(account.appId))
+      throw unavailable();
+    appIds.add(account.appId);
+    const { appId, accountIdentifier, realmId, isDefault } = account;
+    return {
+      service: serviceFor(accountIdentifier),
+      account: { appId, accountIdentifier, realmId, isDefault },
+    };
   });
+  let pending: Target | undefined;
+  if (tempDetails) {
+    validateOwner(tempDetails);
+    const { accountIdentifier, realmId, setupId, startsForgotRecovery, recoveryMode, recoveryAppId, unwritten } = tempDetails;
+    if (setupId !== undefined && !isStagedSetup(tempDetails)) throw unavailable();
+    if ((recoveryMode !== undefined || recoveryAppId !== undefined) &&
+        (!isStagedSetup(tempDetails) || (recoveryMode !== 'restore' && recoveryMode !== 'forgot') ||
+          typeof recoveryAppId !== 'string' || !recoveryAppId)) throw unavailable();
+    pending = { service: serviceFor(accountIdentifier), pending: { accountIdentifier, realmId, setupId, startsForgotRecovery, recoveryMode, recoveryAppId, unwritten } };
+  }
+  let unchanged = true;
+  const isCurrent = () => {
+    if (!unchanged || session !== currentBackupAccountSession()) return false;
+    const state = reduxStore.getState();
+    const current = state.account.allAccounts;
+    const currentPending = state.account.tempDetails;
+    unchanged =
+      state.storage.appId === selected &&
+      current.length === accounts.length &&
+      !!currentPending === !!pending &&
+      (!pending ||
+        (currentPending?.accountIdentifier === pending.pending.accountIdentifier &&
+          currentPending?.realmId === pending.pending.realmId &&
+          currentPending?.setupId === pending.pending.setupId &&
+          currentPending?.startsForgotRecovery === pending.pending.startsForgotRecovery &&
+          currentPending?.recoveryMode === pending.pending.recoveryMode &&
+          currentPending?.recoveryAppId === pending.pending.recoveryAppId)) &&
+      accounts.every(
+        ({ account }, index) =>
+          account.appId === current[index]?.appId &&
+          account.accountIdentifier === current[index]?.accountIdentifier &&
+          account.realmId === current[index]?.realmId
+      );
+    return unchanged;
+  };
+
+  return { selected, accounts, pending, isCurrent };
+};
+type Scope = ReturnType<typeof captureScope>;
+
+const allTargets = ({ accounts, pending }: Scope): Target[] =>
+  pending ? [...accounts, pending] : accounts.length ? accounts : [{ service: undefined }];
+const selectedTarget = (scope: Scope, appId?: string) => {
+  if (appId) {
+    return scope.selected === appId
+      ? scope.accounts.find(({ account }) => account.appId === appId)
+      : undefined;
+  }
+  return !scope.selected && !scope.accounts.length ? scope.pending : undefined;
 };
 
-export const fetch = async (hash_current: string): Promise<{
-  encryptedKey: string;
-  account?: Account;
-}> => {
+const load = async (target: Target): Promise<Snapshot | undefined> => {
+  const revision = revisionFor(target.service);
+  const raw = await read(target.service);
+  if (!raw) return undefined;
+  if (
+    typeof raw.username !== 'string' ||
+    !raw.username ||
+    (target.service !== undefined && raw.service !== undefined && raw.service !== target.service)
+  )
+    throw unavailable();
+  return { raw: { ...raw }, record: parseCredential(raw.password), revision };
+};
+
+const check = async (target: Target, snapshot: Snapshot, isCurrent: () => boolean) =>
+  isCurrent() &&
+  snapshot.revision === revisionFor(target.service) &&
+  same(await read(target.service), snapshot.raw) &&
+  isCurrent();
+
+const replace = async (
+  target: Target,
+  prior: Snapshot | undefined,
+  record: CredentialRecord,
+  isCurrent: () => boolean,
+  reserveWrite?: () => Promise<boolean>
+): Promise<Snapshot | undefined> => {
+  if (!isCurrent() || (prior && prior.revision !== revisionFor(target.service))) return undefined;
+  const expected = {
+    username: prior?.raw.username ?? config.ENC_KEY_STORAGE_IDENTIFIER,
+    password: JSON.stringify(record),
+    storage: prior?.raw.storage,
+    service: prior?.raw.service,
+  };
+  // Android's setter otherwise selects its current default cipher. Preserve the
+  // cipher that supplied this credential, including a legacy supported cipher.
+  const storage =
+    expected.storage === undefined || expected.storage === 'keychain'
+      ? undefined
+      : Object.values(Keychain.STORAGE_TYPE).find((cipher) => cipher === expected.storage);
+  if (expected.storage && expected.storage !== 'keychain' && !storage) return undefined;
+  // Keep all checks and allocations before the final service-specific reread.
+  parseCredential(expected.password);
+  const before = await read(target.service);
+  if (!isCurrent() || !same(before, prior?.raw ?? false)) return undefined;
+  if (same(before, expected)) return prior;
+  if (reserveWrite && (!(await reserveWrite()) || !isCurrent() ||
+      !same(await read(target.service), before) || !isCurrent())) return undefined;
   try {
-    const allAccounts = reduxStore.getState().account.allAccounts;
-    // Legacy installations have only the default service and no account catalog.
-    const owners: (Account | undefined)[] = allAccounts.length ? allAccounts : [undefined];
-    for (const account of owners) {
-      if (account && typeof account.accountIdentifier !== 'string')
-        throw new Error('Saved account service is unavailable');
-      const identifier = account?.accountIdentifier || undefined;
-      const credentials = await Keychain.getGenericPassword({
-        service: identifier,
-      });
-      if (credentials) {
-        const password = JSON.parse(credentials.password);
-        if (hash_current === password.hash && typeof password.enc_key === 'string') {
-          // A native PIN replacement can commit before its JS acknowledgement
-          // or catalog update. Route by the service that supplied the key, not
-          // by a possibly stale PIN hash in the account catalog.
-          return { encryptedKey: password.enc_key, account: account ? { ...account } : undefined };
-        }
+    await Keychain.setGenericPassword(expected.username, expected.password, {
+      service: target.service,
+      accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED,
+      keeperPreserveExisting: true,
+      ...(storage ? { storage } : {}),
+    });
+  } catch {
+    // Native may commit before rejecting its acknowledgment.
+  }
+
+  let saved: NativeCredential | false | undefined;
+  try {
+    try {
+      saved = await read(target.service);
+    } catch {
+      // One retry distinguishes a transient read failure from an unknown commit.
+      saved = await read(target.service);
+    }
+  } finally {
+    if (saved === undefined || !same(saved, before))
+      revisions.set(target.service, revisionFor(target.service) + 1);
+  }
+  if (
+    !saved ||
+    !same(saved, expected) ||
+    (target.service !== undefined &&
+      saved.service !== undefined &&
+      saved.service !== target.service)
+  )
+    return undefined;
+  return { raw: { ...saved }, record, revision: revisionFor(target.service) };
+};
+
+const pinAlreadyUsed = async (
+  scope: Scope,
+  pin: string,
+  isCurrent: () => boolean,
+  excluded?: Target
+) => {
+  // Scan sequentially to bound peak KDF memory to a single account.
+  for (const target of allTargets(scope).filter((entry) => entry !== excluded)) {
+    if (!isCurrent()) throw unavailable();
+    // eslint-disable-next-line no-await-in-loop
+    const snapshot = await load(target);
+    // eslint-disable-next-line no-await-in-loop
+    const matched = snapshot && (await matchesPin(snapshot.record, pin, isCurrent));
+    if (!isCurrent()) throw unavailable();
+    if (matched) return true;
+  }
+  return false;
+};
+
+export const canStageCredential = async (identifier: string) => {
+  try {
+    if (typeof identifier !== 'string') return false;
+    const scope = captureScope();
+    const service = serviceFor(identifier);
+    const firstSetup = !scope.accounts.length;
+    if (scope.pending || scope.accounts.length >= MAX_ACCOUNTS ||
+        (firstSetup ? !!scope.selected || service !== undefined : service === undefined) ||
+        scope.accounts.some((candidate) => candidate.service === service)) return false;
+    return await runCredentialWork(async () =>
+      scope.isCurrent() && !(await read(service)) && scope.isCurrent());
+  } catch {
+    return false;
+  }
+};
+
+export const replaceUnwrittenSetup = async (intent: SetupIntent, replaceIntent: () => boolean) => {
+  try {
+    const scope = captureScope();
+    const target = scope.pending;
+    const isCurrent = () => scope.isCurrent() &&
+      reduxStore.getState().account.tempDetails?.unwritten === true && readPersistedSetupIntent(intent);
+    if (intent.unwritten !== true || !sameSetupIntent(target?.pending, intent) || intent.recoveryMode)
+      return false;
+    return await runCredentialWork(async () =>
+      isCurrent() && (await read(target.service)) === false && isCurrent() && replaceIntent());
+  } catch {
+    return false;
+  }
+};
+
+export const createCredential = async (
+  pin: string, key: string, identifier: string, reserveSetupWrite?: () => Promise<boolean>
+) => {
+  try {
+    if (!isAppPin(pin) || !isRealmKey(key) || typeof identifier !== 'string') return false;
+    const scope = captureScope();
+    const service = serviceFor(identifier);
+    const firstSetup = scope.accounts.length === 0;
+    if (
+      (firstSetup ? !!scope.selected || service !== undefined : service === undefined) ||
+      scope.pending?.service !== service ||
+      !isStagedSetup(scope.pending?.pending) ||
+      scope.accounts.length >= MAX_ACCOUNTS ||
+      scope.accounts.some((candidate) => candidate.service === service)
+    )
+      return false;
+    const intent = scope.pending.pending;
+    const { isCurrent } = scope;
+    let durableIntent = intent;
+    const isDurable = () => isCurrent() && readPersistedSetupIntent(durableIntent);
+    const reserveWrite = intent.unwritten === true ? async () => {
+      if (!reserveSetupWrite || !isDurable() || !(await reserveSetupWrite())) return false;
+      durableIntent = { ...intent, unwritten: undefined };
+      return isDurable();
+    } : undefined;
+    return await runCredentialWork(async () => {
+      if (!isDurable()) return false;
+      // A retry uses the same staged service and never overwrites a committed record.
+      if (await read(service)) return false;
+      if (await pinAlreadyUsed(scope, pin, isCurrent, scope.pending)) return duplicatePin;
+      if (!isCurrent()) return false;
+      const candidate = await newCredential(pin, key, isCurrent);
+      candidate.metadata = { setupIntent: {
+        setupId: intent.setupId, realmId: intent.realmId, accountIdentifier: intent.accountIdentifier,
+        ...(intent.startsForgotRecovery && { startsForgotRecovery: true }),
+      } };
+      return !!(await replace(scope.pending, undefined, candidate, isDurable, reserveWrite)) && isDurable();
+    });
+  } catch {
+    return false;
+  }
+};
+
+type Proof = {
+  target: Target;
+  snapshot: Snapshot;
+  scope: Scope;
+};
+
+type UnlockedCredential = {
+  key: string;
+  account?: Account;
+  pending?: PendingOwner;
+  isCurrent: () => Promise<boolean>;
+};
+const proofs = new WeakMap<UnlockedCredential, Proof>();
+
+const unlocked = (proof: Proof): UnlockedCredential => {
+  const { pending, account } = proof.target;
+  const { record } = proof.snapshot;
+  const nativeIntent = isLegacyCredential(record) ? undefined : record.metadata?.setupIntent;
+  const isPendingIntact = () => !pending
+    ? !!account || nativeIntent === undefined
+    : pending.setupId === undefined
+      ? isLegacyCredential(record) && readPersistedLegacySetup(pending)
+      : isStagedSetup(pending) && sameSetupIntent(pending, nativeIntent) &&
+        readPersistedSetupIntent(pending, pending.recoveryMode, pending.recoveryAppId);
+  if (!isPendingIntact()) throw unavailable();
+  const credential = {
+    key: realmKey(proof.snapshot.record),
+    account: proof.target.account,
+    pending: proof.target.pending,
+    isCurrent: async () => {
+      try {
+        return await runCredentialWork(() =>
+          check(proof.target, proof.snapshot,
+            () => proof.scope.isCurrent() && isPendingIntact())
+        );
+      } catch {
+        return false;
+      }
+    },
+  };
+  proofs.set(credential, proof);
+  return credential;
+};
+
+const authenticatePin = async (
+  scope: Scope,
+  pin: string,
+  targets: Target[],
+  requireRecord = false
+) => {
+  if (!scope.isCurrent()) throw unavailable();
+  if (!isAppPin(pin)) throw new IncorrectPinError();
+  let proof: Proof | undefined;
+  let recordFound = false;
+  // A full scan detects ambiguous PIN matches across legacy and new accounts.
+  for (const target of targets) {
+    if (!scope.isCurrent()) throw unavailable();
+    // eslint-disable-next-line no-await-in-loop
+    const snapshot = await load(target);
+    if (!snapshot && requireRecord) throw unavailable();
+    if (snapshot) {
+      recordFound = true;
+      // eslint-disable-next-line no-await-in-loop
+      const matched = await matchesPin(snapshot.record, pin, scope.isCurrent);
+      // The selected-account result must observe a conclusive mismatch even
+      // when the native record changes while the PIN check is in flight.
+      // eslint-disable-next-line no-await-in-loop
+      if (requireRecord && !(await check(target, snapshot, scope.isCurrent))) throw unavailable();
+      if (matched) {
+        if (proof) throw unavailable();
+        proof = { target, snapshot, scope };
       }
     }
-    throw new Error('Incorrect Passcode');
-  } catch (err) {
-    console.log(err);
-    throw err;
+  }
+  if (!recordFound || !scope.isCurrent()) throw unavailable();
+  if (!proof) throw new IncorrectPinError();
+  if (!requireRecord && !(await check(proof.target, proof.snapshot, scope.isCurrent)))
+    throw unavailable();
+  return proof;
+};
+
+export const unlockWithPin = async (pin: string, appId?: string): Promise<UnlockedCredential> => {
+  const scope = captureScope();
+  const selected = appId === undefined ? undefined : selectedTarget(scope, appId);
+  if (appId !== undefined && !selected) throw unavailable();
+  return runCredentialWork(async () =>
+    unlocked(
+      await authenticatePin(scope, pin, selected ? [selected] : allTargets(scope), !!selected)
+    )
+  );
+};
+
+export const checkSelectedPin = async (
+  pin: string,
+  appId: string
+): Promise<'verified' | 'incorrect' | 'unavailable'> => {
+  try {
+    if (!isAppPin(pin)) return 'unavailable';
+    const scope = captureScope();
+    const selected = appId && selectedTarget(scope, appId);
+    if (!selected) return 'unavailable';
+    await runCredentialWork(() => authenticatePin(scope, pin, [selected], true));
+    return 'verified';
+  } catch (error) {
+    return error instanceof IncorrectPinError ? 'incorrect' : 'unavailable';
+  }
+};
+
+export const verifySelectedPin = async (pin: string, appId: string) =>
+  (await checkSelectedPin(pin, appId)) === 'verified';
+
+export type BiometricPurpose = 'login' | 'relogin' | 'sign-transaction' | 'add-mobile-key';
+type SelectedBiometricPurpose = Exclude<BiometricPurpose, 'login'>;
+export type BiometricChallenge = Readonly<{ payload: string }>;
+
+type ChallengeState = {
+  appId: string;
+  purpose: BiometricPurpose;
+  target: Target;
+  scope: Scope;
+  deadline: number;
+  enabled: () => boolean;
+  fingerprint?: string;
+  revision?: number;
+  claimed: boolean;
+};
+
+const CHALLENGE_TTL_MS = 120_000;
+const MAX_CHALLENGES = 6;
+const biometricChallenges = new Map<BiometricChallenge, ChallengeState>();
+const biometricNow = () => globalThis.performance.now();
+const fingerprint = ({ username, password, service, storage }: NativeCredential) =>
+  credentialFingerprint(JSON.stringify([username, password, service, storage]));
+const isSelectedBiometricPurpose = (purpose: unknown): purpose is SelectedBiometricPurpose =>
+  purpose === 'relogin' || purpose === 'sign-transaction' || purpose === 'add-mobile-key';
+
+let enablementEpoch = 0;
+let observingEnablement = false;
+const observeBiometricEnablement = () => {
+  if (observingEnablement) return;
+  const readEnablement = () => {
+    const state = reduxStore.getState();
+    return [state.account.biometricEnabledAppId, state.settings?.loginMethod];
+  };
+  let [appId, method] = readEnablement();
+  // Observe every enablement transition, including disable followed by
+  // re-enable before the native prompt or a subsequent Realm open resolves.
+  reduxStore.subscribe(() => {
+    const [nextAppId, nextMethod] = readEnablement();
+    if (nextAppId === appId && nextMethod === method) return;
+    appId = nextAppId;
+    method = nextMethod;
+    enablementEpoch += 1;
+  });
+  observingEnablement = true;
+};
+
+export const cancelBiometricChallenge = (challenge?: BiometricChallenge) => {
+  if (challenge) biometricChallenges.delete(challenge);
+};
+
+const biometricChallengeCurrent = (pending: ChallengeState) =>
+  biometricNow() < pending.deadline && pending.scope.isCurrent() && pending.enabled();
+
+export const beginBiometricChallenge = async (
+  appId: string,
+  purpose: BiometricPurpose
+): Promise<BiometricChallenge | undefined> => {
+  let challenge: BiometricChallenge | undefined;
+  try {
+    if (purpose !== 'login' && !isSelectedBiometricPurpose(purpose)) return undefined;
+    const scope = captureScope();
+    const target =
+      purpose === 'login'
+        ? scope.accounts.find(({ account }) => account.appId === appId) ??
+          (!scope.accounts.length && scope.selected === appId
+            ? scope.pending ?? { service: undefined }
+            : undefined)
+        : appId && selectedTarget(scope, appId);
+    if (!target) return undefined;
+
+    observeBiometricEnablement();
+    const originEnablement = enablementEpoch;
+    const method = reduxStore.getState().settings?.loginMethod;
+    const enabled = () => {
+      const state = reduxStore.getState();
+      if (enablementEpoch !== originEnablement || state.settings?.loginMethod !== method)
+        return false;
+      if (purpose === 'login' && scope.accounts.length === 0) return method === 'BIOMETRIC';
+      return (
+        state.account.biometricEnabledAppId === appId &&
+        (purpose === 'login' || method === 'BIOMETRIC')
+      );
+    };
+    if (!enabled()) return undefined;
+    for (const [token, pending] of biometricChallenges) {
+      if (!biometricChallengeCurrent(pending)) cancelBiometricChallenge(token);
+    }
+    if (biometricChallenges.size >= MAX_CHALLENGES) return undefined;
+
+    const token = Object.freeze({ payload: `keeper-biometric-v1:${generateRealmKey()}` });
+    challenge = token;
+    const pending: ChallengeState = {
+      appId,
+      purpose,
+      target,
+      scope,
+      enabled,
+      deadline: biometricNow() + CHALLENGE_TTL_MS,
+      claimed: false,
+    };
+    const isCurrent = () =>
+      biometricChallenges.get(token) === pending && biometricChallengeCurrent(pending);
+    biometricChallenges.set(token, pending);
+
+    const loaded = await runCredentialWork(async () => {
+      if (!isCurrent()) return false;
+      const snapshot = await load(target);
+      if (!snapshot?.record.pubKey || !isCurrent()) return false;
+      pending.fingerprint = fingerprint(snapshot.raw);
+      pending.revision = snapshot.revision;
+      return true;
+    });
+    if (loaded && isCurrent()) return token;
+  } catch {
+    // Native enrollment, randomness and read errors fail through the same path.
+  }
+  cancelBiometricChallenge(challenge);
+  return undefined;
+};
+
+const authenticateBiometric = async (
+  signature: string,
+  appId: string,
+  challenge: BiometricChallenge | undefined,
+  purpose: BiometricPurpose
+): Promise<Proof> => {
+  const pending = challenge && biometricChallenges.get(challenge);
+  if (!pending || pending.claimed || !pending.fingerprint) throw unavailable();
+  pending.claimed = true;
+  const { target, scope } = pending;
+  const isCurrent = () =>
+    biometricChallenges.get(challenge) === pending && biometricChallengeCurrent(pending);
+  try {
+    if (
+      pending.appId !== appId ||
+      pending.purpose !== purpose ||
+      typeof signature !== 'string' ||
+      !signature ||
+      signature.length > 4096 ||
+      !isCurrent()
+    )
+      throw unavailable();
+
+    return await runCredentialWork(async () => {
+      if (!isCurrent()) throw unavailable();
+      const snapshot = await load(target);
+      if (
+        !snapshot?.record.pubKey ||
+        !isCurrent() ||
+        snapshot.revision !== pending.revision ||
+        fingerprint(snapshot.raw) !== pending.fingerprint
+      )
+        throw unavailable();
+
+      const signer = new NodeRSA();
+      signer.importKey(Buffer.from(snapshot.record.pubKey, 'base64'), 'public-der');
+      if (
+        !signer.verify(Buffer.from(challenge.payload), signature, 'utf8', 'base64') ||
+        !(await check(target, snapshot, isCurrent))
+      )
+        throw unavailable();
+      return {
+        target,
+        snapshot,
+        scope: { ...scope, isCurrent: () => scope.isCurrent() && pending.enabled() },
+      };
+    });
+  } catch {
+    throw unavailable();
+  } finally {
+    cancelBiometricChallenge(challenge);
+  }
+};
+
+export const unlockWithBiometric = async (
+  signature: string,
+  appId: string,
+  challenge?: BiometricChallenge
+): Promise<UnlockedCredential> =>
+  unlocked(await authenticateBiometric(signature, appId, challenge, 'login'));
+
+export const verifySelectedBiometric = async (
+  signature: string,
+  appId: string,
+  challenge?: BiometricChallenge,
+  purpose: SelectedBiometricPurpose = 'relogin'
+) => {
+  try {
+    return (
+      isSelectedBiometricPurpose(purpose) &&
+      !!(await authenticateBiometric(signature, appId, challenge, purpose))
+    );
+  } catch {
+    return false;
+  }
+};
+
+export const migrateCredential = async (
+  credential: UnlockedCredential,
+  pin: string,
+  stillVerified: () => boolean
+) => {
+  try {
+    const proof = proofs.get(credential);
+    if (!proof) return false;
+    const { target, snapshot, scope } = proof;
+    if (!isLegacyCredential(snapshot.record)) return false;
+    const isCurrent = () => scope.isCurrent() && stillVerified();
+    return await runCredentialWork(async () => {
+      if (
+        !(await check(target, snapshot, isCurrent)) ||
+        !(await matchesPin(snapshot.record, pin, isCurrent))
+      )
+        return false;
+      const next = await newCredential(pin, realmKey(snapshot.record), isCurrent, snapshot.record);
+      const saved = await replace(target, snapshot, next, isCurrent);
+      if (!saved) return false;
+      proof.snapshot = saved;
+      return isCurrent();
+    });
+  } catch {
+    return false;
+  }
+};
+
+export const rotateCredential = async (
+  oldPin: string,
+  newPin: string,
+  appId: string,
+  stillVerified: () => boolean,
+  origin?: CredentialMutation
+) => {
+  try {
+    if (!isAppPin(oldPin) || !isAppPin(newPin)) return false;
+    const proof = origin ? mutationProofs.get(origin) : undefined;
+    if (origin && (!proof || origin.appId !== appId)) return false;
+    const scope = proof?.scope ?? captureScope();
+    const target = appId && (proof?.target ?? selectedTarget(scope, appId));
+    if (!target) return false;
+    const isCurrent = () => scope.isCurrent() && stillVerified();
+    return await runCredentialWork(async () => {
+      if (!isCurrent()) return false;
+      const snapshot =
+        proof?.snapshot ?? (await authenticatePin(scope, oldPin, [target], true)).snapshot;
+      if (
+        proof &&
+        (!(await check(target, snapshot, isCurrent)) ||
+          !(await matchesPin(snapshot.record, oldPin, isCurrent)))
+      )
+        return false;
+      if (!isCurrent()) return false;
+      if (oldPin === newPin || (await pinAlreadyUsed(scope, newPin, isCurrent, target)))
+        return duplicatePin;
+      if (!isCurrent()) return false;
+      const next = await newCredential(
+        newPin,
+        realmKey(snapshot.record),
+        isCurrent,
+        snapshot.record
+      );
+      return !!(await replace(target, snapshot, next, isCurrent)) && isCurrent();
+    });
+  } catch {
+    return false;
+  }
+};
+
+export type CredentialMutation = { readonly appId?: string };
+const mutationProofs = new WeakMap<CredentialMutation, Proof>();
+
+export const captureCredentialMutation = async (
+  appId?: string
+): Promise<CredentialMutation | undefined> => {
+  try {
+    const scope = captureScope();
+    const target = selectedTarget(scope, appId);
+    if (!target) return undefined;
+    return await runCredentialWork(async () => {
+      if (!scope.isCurrent()) return undefined;
+      const snapshot = await load(target);
+      if (!snapshot || !scope.isCurrent()) return undefined;
+      const origin = { appId };
+      mutationProofs.set(origin, { scope, target, snapshot });
+      return origin;
+    });
+  } catch {
+    return undefined;
+  }
+};
+
+export const storeBiometricPubKey = async (
+  pubKey: string,
+  appId?: string,
+  stillVerified?: () => boolean,
+  origin?: CredentialMutation
+) => {
+  try {
+    if (!isBiometricPublicKey(pubKey)) return false;
+    const proof = origin ? mutationProofs.get(origin) : undefined;
+    if (origin && (!proof || origin.appId !== appId)) return false;
+    const scope = proof?.scope ?? captureScope();
+    const target = proof?.target ?? selectedTarget(scope, appId);
+    if (!target) return false;
+    const isCurrent = () => scope.isCurrent() && (stillVerified?.() ?? true);
+    return await runCredentialWork(async () => {
+      if (!isCurrent()) return false;
+      const snapshot = proof?.snapshot ?? (await load(target));
+      if (!snapshot || !isCurrent()) return false;
+      const next = { ...snapshot.record, pubKey };
+      return !!(await replace(target, snapshot, next, isCurrent)) && isCurrent();
+    });
+  } catch {
+    return false;
   }
 };
 
@@ -115,17 +777,15 @@ export const hasPin = async (
   let phase: StartupFailurePhase = 'ACCOUNT_STATE';
   let reported = false;
   try {
-    let allAccounts = reduxStore.getState().account.allAccounts;
-    // if allAccounts is empty | upgraded app with old passcode configuration
-    if (!allAccounts.length) {
-      allAccounts = [{ accountIdentifier: undefined }];
-    }
-    for (const index in allAccounts) {
+    const state = reduxStore.getState();
+    const { allAccounts, tempDetails } = state.account;
+    const owners = tempDetails ? [...allAccounts, tempDetails] : allAccounts;
+    // A legacy installation with no catalog or pending setup uses the default service.
+    const candidates = owners.length ? owners : [{ accountIdentifier: '' }];
+    for (const owner of candidates) {
       phase = 'ACCOUNT_STATE';
-      const identifier =
-        allAccounts[index].accountIdentifier == ''
-          ? undefined
-          : allAccounts[index].accountIdentifier;
+      if (typeof owner.accountIdentifier !== 'string') throw unavailable();
+      const identifier = serviceFor(owner.accountIdentifier);
       phase = 'NATIVE_CREDENTIAL_READ';
       let pending;
       try {
@@ -137,6 +797,7 @@ export const hasPin = async (
       }
       let credentials;
       try {
+        // eslint-disable-next-line no-await-in-loop
         credentials = await pending;
       } catch (err) {
         reported = true;
@@ -145,125 +806,22 @@ export const hasPin = async (
       }
       phase = 'CREDENTIAL_JSON';
       if (credentials) {
-        const password = JSON.parse(credentials.password);
-        if (password) {
-          return true;
+        try {
+          JSON.parse(credentials.password);
+        } catch {
+          throw new SyntaxError('Invalid credential JSON');
         }
+        // An unrecognized but occupied service cannot authorize new setup.
+        return true;
       }
     }
+    phase = 'ACCOUNT_STATE';
+    if (allAccounts.length || state.storage?.appId || (tempDetails && !isStagedSetup(tempDetails)))
+      throw unavailable();
     return false;
   } catch (err) {
     if (!reported) reportStartupFailure(onFailure, phase, 'THREW', err);
     if (throwOnError) throw err;
     return false;
-  }
-};
-
-export const remove = async (key) => {
-  try {
-    //
-  } catch (err) {
-    console.log(err);
-    return false;
-  }
-  return true;
-};
-
-export const storeBiometricPubKey = async (pubKey: string, appId) => {
-  const session = currentBackupAccountSession();
-  return runCredentialWrite(async () => {
-    try {
-      const initial = reduxStore.getState();
-      const selectedAppId = initial.storage.appId;
-      // Unknown requested accounts must never fall through to the default service.
-      // Before the first KeeperApp exists, bind only its explicit pending setup record.
-      const account = appId
-        ? initial.account.allAccounts.find((entry) => entry.appId === appId)
-        : !selectedAppId && initial.account.allAccounts.length === 0 ? initial.account.tempDetails : undefined;
-      if (!account || typeof account.accountIdentifier !== 'string' || !account.realmId ||
-          (appId && selectedAppId !== appId)) return false;
-      const identifier = account.accountIdentifier;
-      const isCurrent = () => {
-        const state = reduxStore.getState();
-        const current = appId ? state.account.allAccounts.find((entry) => entry.appId === appId) :
-          !state.storage.appId && state.account.allAccounts.length === 0 ? state.account.tempDetails : undefined;
-        return session === currentBackupAccountSession() && state.storage.appId === selectedAppId &&
-          current?.accountIdentifier === identifier && current?.realmId === account.realmId &&
-          current?.hash === account.hash;
-      };
-      const service = identifier === '' ? undefined : identifier;
-      const credentials = await Keychain.getGenericPassword({ service });
-      if (!isCurrent() || !credentials) return false;
-      const password = JSON.parse(credentials.password);
-      if (!password || typeof password.hash !== 'string' || typeof password.enc_key !== 'string' ||
-          password.hash !== account.hash) return false;
-      const result = await Keychain.setGenericPassword(credentials.username, JSON.stringify({ ...password, pubKey }), {
-        accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED,
-        service,
-        keeperPreserveExisting: true,
-      });
-      if (!result || !isCurrent()) return false;
-      const readback = await Keychain.getGenericPassword({ service });
-      if (!isCurrent() || !readback || readback.username !== credentials.username) return false;
-      const saved = JSON.parse(readback.password);
-      return saved.hash === password.hash && saved.enc_key === password.enc_key && saved.pubKey === pubKey;
-    } catch (error) {
-      return false;
-    }
-  });
-};
-
-export const verifyBiometricAuth = async (signature: string, payload: string) => {
-  try {
-    const allAccounts = reduxStore.getState().account.allAccounts;
-    const account = allAccounts.find((entry) => entry.appId === payload);
-    if (!account || typeof account.accountIdentifier !== 'string')
-      throw new Error('Saved account service is unavailable');
-    let identifier = account.accountIdentifier;
-    if (identifier == '') identifier = undefined;
-    const keychain = await Keychain.getGenericPassword({ service: identifier });
-    if (!keychain) {
-      throw Error('Failed to get keychain');
-    }
-    const credentials = JSON.parse(keychain.password);
-    const publicKeyBuffer = Buffer.from(credentials.pubKey, 'base64');
-    const key = new NodeRSA();
-    const signer = key.importKey(publicKeyBuffer, 'public-der');
-    const isVerified = signer.verify(Buffer.from(payload), signature, 'utf8', 'base64');
-    if (isVerified) {
-      return {
-        success: true,
-        encryptedKey: credentials.enc_key,
-        hash: credentials.hash,
-        account: { ...account },
-      };
-    }
-    return {
-      success: false,
-    };
-  } catch (error) {
-    return {
-      success: false,
-    };
-  }
-};
-
-export const fetchSpecific = async (hash_current: string, appId: string) => {
-  try {
-    const allAccounts = reduxStore.getState().account.allAccounts;
-    const identifier = allAccounts.find((account) => account.appId === appId).accountIdentifier;
-    const credentials = await Keychain.getGenericPassword({
-      service: identifier == '' ? undefined : identifier,
-    });
-    if (credentials) {
-      const password = JSON.parse(credentials.password);
-      if (hash_current === password.hash) {
-        return password.enc_key;
-      }
-    }
-    throw new Error('Incorrect Passcode');
-  } catch (err) {
-    console.log(err);
-    throw err;
   }
 };

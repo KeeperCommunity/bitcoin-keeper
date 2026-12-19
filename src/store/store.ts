@@ -1,5 +1,4 @@
 import { persistReducer, createMigrate, persistStore } from 'redux-persist';
-import storage from 'redux-persist/lib/storage';
 import { combineReducers } from 'redux';
 import { configureStore } from '@reduxjs/toolkit';
 import createSagaMiddleware from 'redux-saga';
@@ -77,12 +76,9 @@ const appReducer = combineReducers({
 });
 
 const rootReducer = (state, action) => {
-  if (action.type === RESET_REDUX_STORE) {
-    storage.removeItem('persist:root');
-    return appReducer(undefined, action);
-  }
-
-  return appReducer(state, action);
+  // Redux Persist writes the reset through the same native adapter as other state.
+  // Avoid deleting the authoritative root while its replacement is still queued.
+  return appReducer(action.type === RESET_REDUX_STORE ? undefined : state, action);
 };
 
 export type RootState = ReturnType<typeof store.getState>;

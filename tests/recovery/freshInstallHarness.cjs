@@ -15,6 +15,7 @@ function freshInstallFixture(options = {}) {
   let activeApp;
   let activeRealm = {};
   let rejectKeyWrite = options.rejectKeyWrite;
+  let rejectWalletWrite = options.rejectWalletWrite;
   let generationCount = 0;
   let faucetRequests = 0;
   const writes = [];
@@ -24,11 +25,16 @@ function freshInstallFixture(options = {}) {
   const originalBulkCreate = f.scope.dbManager.createObjectBulk;
   const originalGetCollection = f.scope.dbManager.getCollection;
   f.scope.realm = { getDatabase: () => activeRealm };
+  f.scope.RealmDatabase = { get file() { return f.state.account.tempDetails?.realmId; } };
+  Object.assign(f.scope, loadModule('src/storage/setupIntent.ts', {
+    './index': { getString: () => JSON.stringify({ account: JSON.stringify(f.state.account) }) },
+    './pinPersistence': { ROOT_PERSIST_KEY: 'persist:root' },
+  }));
   f.scope.dbManager.getObjectByIndex = (schema, ...args) =>
     schema === 'KeeperApp' ? activeApp : originalGet(schema, ...args);
   f.scope.dbManager.createObject = (schema, value, ...args) => {
     writes.push({ schema, owner: f.state.storage.appId });
-    if ((schema === 'Wallet' && options.rejectWalletWrite) ||
+    if ((schema === 'Wallet' && rejectWalletWrite) ||
       (schema === 'Signer' && rejectKeyWrite)) return false;
     if (schema !== 'KeeperApp') return originalCreate(schema, value, ...args);
     if (options.rejectAppWrite) return false;
@@ -38,7 +44,7 @@ function freshInstallFixture(options = {}) {
   };
   f.scope.dbManager.createObjectBulk = (schema, values, ...args) => {
     writes.push({ schema, owner: f.state.storage.appId });
-    if ((schema === 'Wallet' && options.rejectWalletWrite) ||
+    if ((schema === 'Wallet' && rejectWalletWrite) ||
       (schema === 'Signer' && rejectKeyWrite)) return false;
     return originalBulkCreate(schema, values, ...args);
   };
@@ -153,6 +159,7 @@ function freshInstallFixture(options = {}) {
     f.switchWriteIndex = writes.length;
   };
   f.allowKeyWrites = () => { rejectKeyWrite = false; };
+  f.allowWalletWrites = () => { rejectWalletWrite = false; };
   f.counts = () => ({ generationCount, faucetRequests });
   f.writes = writes;
   return f;
