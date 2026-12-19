@@ -486,6 +486,8 @@ function LoginScreen({ navigation, route }) {
     );
   }
 
+  const inlineError = loginError ? errMessage : '';
+
   return (
     <Box style={styles.content} safeAreaTop backgroundColor={slider_background}>
       <Box flex={1}>
@@ -509,12 +511,15 @@ function LoginScreen({ navigation, route }) {
                 />
               </Box>
             </Box>
-            <Box>
-              {loginError && (
-                <Text style={styles.errorMessage} color={`${colorMode}.error`}>
-                  {errMessage}
-                </Text>
-              )}
+            <Box collapsable={false}>
+              <Text
+                style={inlineError ? styles.errorMessage : styles.emptyErrorMessage}
+                color={`${colorMode}.error`}
+                accessible={!!inlineError}
+                accessibilityLabel={inlineError || undefined}
+              >
+                {inlineError}
+              </Text>
             </Box>
           </Box>
           {!canLogin && (
@@ -688,6 +693,7 @@ const styles = StyleSheet.create({
     flex: 1,
     padding: 10,
   },
+  emptyErrorMessage: { height: 0 },
   errorMessage: {
     fontStyle: 'italic',
     fontSize: 12,
