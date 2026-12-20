@@ -10,7 +10,8 @@ import { DerivationPurpose, SignerType, WalletType } from 'src/services/wallets/
 import WalletUtilities from 'src/services/wallets/operations/utils';
 import crypto from 'crypto';
 import dbManager from 'src/storage/realm/dbManager';
-import realm from 'src/storage/realm/realm';
+import realm, { RealmDatabase } from 'src/storage/realm/realm';
+import { isStagedSetup, readPersistedLegacySetup, readPersistedSetupIntent } from 'src/storage/setupIntent';
 import Relay from 'src/services/backend/Relay';
 import { selectKeeperRegistration } from 'src/services/assistedMultisig/trialRegistration';
 import type { OfflineTrialAccountProof } from 'src/services/assistedMultisig/offlineAccountRecovery';
@@ -72,6 +73,16 @@ export function* setupKeeperAppWorker({ payload, originBackupWriteIntent }: {
     let publicId;
     let imageEncryptionKey;
     const app: KeeperApp = yield call(dbManager.getObjectByIndex, RealmSchema.KeeperApp);
+    const { tempDetails, allAccounts } = store.getState().account;
+    const resume = store.getState().login?.pendingSetupResume;
+    const legacyResume = tempDetails && !tempDetails.setupId && resume === 'new';
+    let checkPending = !!tempDetails?.setupId || !!legacyResume;
+    const stagedSetupCurrent = () => !checkPending ||
+      (RealmDatabase.file === tempDetails.realmId &&
+        store.getState().account.tempDetails === tempDetails &&
+        (legacyResume ? readPersistedLegacySetup(tempDetails) :
+          isStagedSetup(tempDetails) && !tempDetails.recoveryMode &&
+          !tempDetails.startsForgotRecovery && readPersistedSetupIntent(tempDetails)));
     let expectedRealmAppId = app?.id;
     isCurrentSetupScope = () => {
       try {
@@ -79,7 +90,7 @@ export function* setupKeeperAppWorker({ payload, originBackupWriteIntent }: {
         const state = store.getState();
         const currentApp = dbManager.getObjectByIndex(RealmSchema.KeeperApp) as unknown as KeeperApp;
         return (
-          realm.getDatabase() === sourceRealm &&
+          realm.getDatabase() === sourceRealm && stagedSetupCurrent() &&
           state.storage.appId === expectedAppId &&
           state.settings.bitcoinNetworkType === bitcoinNetworkType &&
           currentApp?.id === expectedRealmAppId
@@ -95,6 +106,9 @@ export function* setupKeeperAppWorker({ payload, originBackupWriteIntent }: {
       assertCurrentSetupScope();
       store.dispatch(action);
     };
+    if (tempDetails?.recoveryMode || tempDetails?.startsForgotRecovery ||
+        (tempDetails && !tempDetails.setupId && resume === 'restore') || !stagedSetupCurrent())
+      throw new Error('Pending setup is unavailable');
     if (app) {
       primaryMnemonic = app.primaryMnemonic;
       primarySeed = app.primarySeed;
@@ -114,8 +128,10 @@ export function* setupKeeperAppWorker({ payload, originBackupWriteIntent }: {
       imageEncryptionKey = generateEncryptionKey(entropy.toString('hex'));
     }
     assertCurrentSetupScope();
+    if (allAccounts.some((account) => account.appId === appID))
+      throw new Error('Keeper account already exists');
     if (recovery && recovery.accountId !== appID) throw new Error('Recovered Keeper identity changed');
-    const registered = recovery ? false : (yield call(register, publicId, appID, fcmToken))?.created;
+    const registered = app || (!recovery && (yield call(register, publicId, appID, fcmToken))?.created);
     assertCurrentSetupScope();
 
     if (recovery || registered) {
@@ -139,7 +155,7 @@ export function* setupKeeperAppWorker({ payload, originBackupWriteIntent }: {
       };
       const appPersisted = yield call(() => {
         assertCurrentSetupScope();
-        return dbManager.createObject(RealmSchema.KeeperApp, newAPP);
+        return app ? true : dbManager.createObject(RealmSchema.KeeperApp, newAPP);
       });
       if (!appPersisted) throw new Error('Failed to persist new app');
       expectedRealmAppId = appID;
@@ -201,7 +217,15 @@ export function* setupKeeperAppWorker({ payload, originBackupWriteIntent }: {
         signer.masterFingerprint === recoveryKeySigner.masterFingerprint &&
         signer.networkType === recoveryKeySigner.networkType
       )) throw new Error('Failed to create Recovery Key');
-      yield call(dispatchForSetup, addAccount(appID));
+      yield call(() => {
+        assertCurrentSetupScope();
+        const current = store.getState().account;
+        if (current.tempDetails !== tempDetails ||
+            current.allAccounts.some((entry) => entry.appId === appID))
+          throw new Error('Pending account changed');
+        checkPending = false;
+        store.dispatch(addAccount(appID));
+      });
       yield call(dispatchForSetup,
         updateDefaultWalletCreatedByAppId({ appId: appID, networkType: bitcoinNetworkType })
       );

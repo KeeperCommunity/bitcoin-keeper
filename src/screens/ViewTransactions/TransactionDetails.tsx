@@ -259,7 +259,11 @@ function TransactionDetails({ route }) {
               </TouchableOpacity>
               <InfoCard
                 title={transactions.Fees}
-                describtion={`${transaction.fee} sats`}
+                describtion={
+                  typeof transaction.fee === 'number' && Number.isFinite(transaction.fee)
+                    ? `${transaction.fee} sats`
+                    : 'Unavailable'
+                }
                 showIcon={false}
                 letterSpacing={2.4}
               />

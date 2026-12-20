@@ -10,6 +10,7 @@ const ts = require('typescript');
 const { combineReducers, createStore, applyMiddleware } = require('redux');
 const { persistReducer, persistStore, createMigrate } = require('redux-persist');
 const { loadModule, functions, enums } = require('./sagaHarness.cjs');
+const { ROOT_PERSIST_KEY, scrubPersistedPinFields } = loadModule('src/storage/pinPersistence.ts');
 const copy = (value) => JSON.parse(JSON.stringify(value));
 const tick = () => new Promise(setImmediate);
 const serialize = (value) => JSON.stringify(Object.fromEntries(Object.entries(value).map(
@@ -19,14 +20,20 @@ const serialize = (value) => JSON.stringify(Object.fromEntries(Object.entries(va
 async function setup(t, { nested, legacy, guarded = true } = {}) {
   const values = new Map([
     ['persist:bhr', nested === undefined ? null : serialize({ ...nested, _persist: { version: -1, rehydrated: true } })],
-    ['persist:root', serialize({ storage: { appId: 'A', pinHash: 'disposable-pin-marker' },
-      account: { allAccounts: [{ appId: 'A' }, { appId: 'B' }], recoveryKeyStatusByAppId: { A: 'confirmed' } },
+    [ROOT_PERSIST_KEY, serialize({ storage: { appId: 'A', pinHash: 'disposable-pin-marker' },
+      account: { allAccounts: [
+        { appId: 'A', accountIdentifier: '', realmId: 'keeper.realm', hash: 'disposable-A-marker' },
+        { appId: 'B', accountIdentifier: 'service-B', realmId: 'B.realm', hash: 'disposable-B-marker' },
+      ], tempDetails: { accountIdentifier: 'pending', realmId: 'pending.realm', hash: 'pending-marker' },
+      recoveryKeyStatusByAppId: { A: 'confirmed' } },
       ...(legacy ? { bhr: legacy } : {}), _persist: { version: 4, rehydrated: true } })],
   ]);
   const reads = new Map();
   const hostStorage = {
     getItem: (key) => new Promise((resolve, reject) => reads.set(key, { resolve, reject })),
-    setItem: async (key, value) => values.set(key, value),
+    setItem: async (key, value) => values.set(
+      key, key === ROOT_PERSIST_KEY ? scrubPersistedPinFields(value) : value
+    ),
     removeItem: async (key) => values.delete(key),
   };
   const bhr = loadModule('src/store/reducers/bhr.ts', {
@@ -77,7 +84,11 @@ async function setup(t, { nested, legacy, guarded = true } = {}) {
   const release = async (key, error) => {
     const previous = actions.filter((action) => action.type === 'persist/REHYDRATE').length;
     const read = reads.get(`persist:${key}`);
-    if (error) read.reject(error); else read.resolve(values.get(`persist:${key}`));
+    if (error) read.reject(error);
+    else {
+      const value = values.get(`persist:${key}`);
+      read.resolve(key === 'root' ? scrubPersistedPinFields(value) : value);
+    }
     for (let i = 0; i < 50 && actions.filter((action) => action.type === 'persist/REHYDRATE').length === previous; i++)
       await tick();
     assert.equal(actions.some((action) => action.type === 'persist/REHYDRATE' && action.key === key), true);
@@ -135,7 +146,17 @@ test('nested rehydration invalidates saved proof and interrupted UI before subsc
   assert.deepEqual(copy(state.bhr.automaticCloudBackupByAppId), before.automaticCloudBackupByAppId);
   assert.deepEqual(copy(state.bhr.signingDevices), before.signingDevices);
   assert.equal(state.bhr.backupMethod, before.backupMethod);
-  assert.equal(state.storage.pinHash, 'disposable-pin-marker');
+  assert.equal(state.storage.appId, 'A');
+  assert.equal(Object.hasOwn(state.storage, 'pinHash'), false);
+  assert.deepEqual(copy(state.account.allAccounts), [
+    { appId: 'A', accountIdentifier: '', realmId: 'keeper.realm' },
+    { appId: 'B', accountIdentifier: 'service-B', realmId: 'B.realm' },
+  ]);
+  assert.deepEqual(copy(state.account.tempDetails), { accountIdentifier: 'pending', realmId: 'pending.realm' });
+  await f.persistor.flush();
+  const stored = f.stored('root');
+  assert.equal(Object.hasOwn(stored.storage, 'pinHash'), false);
+  assert.deepEqual(stored.account, copy(state.account));
   assert.equal(state.account.recoveryKeyStatusByAppId.A, 'confirmed');
   assert.equal(state.bhr.backupAllSuccess, false);
   assert.equal(state.bhr.backupAllLoading, false);
@@ -217,4 +238,18 @@ test('proof-gated fresh completion remains possible and cannot clear another acc
   f.store.dispatch(f.bhr.commitBackupInspection({ appId: 'A', phase: 'verified', pending: false }));
   assert.equal(f.store.getState().bhr.backupRepairStateByAppId.A, 'unverified');
   assert.equal(f.store.getState().bhr.pendingAllBackupByAppId.B, true);
+});
+
+test('Redux reset writes the replacement snapshot through the selected persist adapter', async (t) => {
+  const f = await setup(t, { nested: savedVerified });
+  await f.finish();
+  await f.persistor.flush();
+  assert.equal(f.stored('root').storage.appId, 'A');
+  f.store.dispatch({ type: 'RESET_REDUX_STORE' });
+  assert.equal(f.store.getState().storage.appId, '');
+  // The prior native snapshot remains readable until the reset write is ready.
+  assert.equal(f.stored('root').storage.appId, 'A');
+  await f.persistor.flush();
+  assert.equal(f.stored('root').storage.appId, '');
+  assert.equal(f.stored('root').account.allAccounts, undefined);
 });

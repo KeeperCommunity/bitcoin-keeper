@@ -29,14 +29,22 @@ function sagaFixture(options = {}) {
   const f = fixture(options);
   f.scope.getJSONFromRealmObject = clone;
   f.scope.captureError = error => { throw error; };
+  f.scope.setManualCoinChoiceResult = payload => ({ type: 'utxos/setManualCoinChoiceResult', payload });
+  f.scope.setSyncingUTXOError = payload => ({ type: 'utxos/setSyncingUTXOError', payload });
   f.scope.dbManager.getObjectById = (kind, id) => f.collections[kind].find(row => row.id === id);
   f.scope.dbManager.updateObjectById = (kind, id, update) => {
     if (options.rejectLocalWrite) return false;
     Object.assign(f.scope.dbManager.getObjectById(kind, id), clone(update));
     return true;
   };
+  f.scope.dbManager.updateObjectByIdWith = (kind, id, transform) => {
+    const object = f.scope.dbManager.getObjectById(kind, id);
+    if (!object || options.rejectLocalWrite) return false;
+    return f.scope.dbManager.updateObjectById(kind, id, transform(object));
+  };
   f.scope.Relay.updateVaultImage = async payload => {
     f.calls.push(['vault', payload]);
+    if (options.backupHold) await options.backupHold;
     if (options.incrementalError) throw Error('offline');
     if (options.rejectIncremental) return { updated: false };
     f.remote.vault = payload.vault;
@@ -49,7 +57,12 @@ function sagaFixture(options = {}) {
     if (options.rejectLocalWrite) return { committed: false };
     const before = clone(f.collections);
     try {
-      write({ objectForPrimaryKey: (kind, id) => f.collections[kind].find(row => row.id === id) });
+      if (options.switchNetworkDuringWrite)
+        f.state.settings.bitcoinNetworkType = enums.NetworkType.TESTNET;
+      write({ objectForPrimaryKey: (kind, id) => kind === f.scope.RealmSchema.KeeperApp
+        ? (f.app.id === id ? f.app : undefined)
+        : f.collections[kind].find(row => row.id === id) });
+      if (options.failAfterWrite) throw Error('post-callback rollback');
     } catch {
       for (const [kind, rows] of Object.entries(before)) f.collections[kind] = rows;
       return { committed: false };
@@ -60,6 +73,7 @@ function sagaFixture(options = {}) {
   f.scope.enqueueAutomaticBackupOperation = async (_commit, mutations) => {
     if (options.online === false)
       return { updated: false, backupConfirmed: false, backupPending: true };
+    if (options.backupHold) await options.backupHold;
     for (const mutation of mutations) {
       const response = await f.scope.Relay[mutation.operation](mutation.body);
       if (!response.updated) return { updated: false, backupConfirmed: false, backupPending: true };
@@ -71,7 +85,8 @@ function sagaFixture(options = {}) {
     'queueCommittedBackupWorker', 'updateVaultImageWorker',
   ]);
   loadFunctions(f.scope, 'src/store/sagas/utxos.ts', [
-    'currentOriginApp', 'persistSpendabilityForOrigin', 'markUTXOSpendabilityWorker',
+    'currentOriginApp', 'persistSpendabilityForOrigin', 'originUiAction',
+    'markUTXOSpendabilityWorker',
   ]);
   return f;
 }
@@ -112,6 +127,31 @@ for (const kind of ['Wallet', 'Vault']) test(`${kind}: manual choice persists be
   assert.ok(f.actions.some(action => action.type === 'invalidateBackupRepair'));
 });
 
+test('committed result is emitted exactly once before a held backup completes', async () => {
+  let releaseBackup;
+  const backupHold = new Promise(resolve => { releaseBackup = resolve; });
+  const f = sagaFixture({ backupHold });
+  const w = withCoins();
+  f.collections.Wallet.push(w);
+
+  const running = f.run('markUTXOSpendabilityWorker', { originAppId: f.app.id,
+    payload: { wallet: w, txId: coin().txId, vout: 0, spendability: 'doNotSpend', requestId: 'held-backup' } });
+  for (let turn = 0; turn < 20 &&
+    !f.actions.some(action => action.type === 'utxos/setManualCoinChoiceResult'); turn += 1)
+    await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(f.collections.Wallet[0].specs.confirmedUTXOs[0].spendability, 'doNotSpend');
+  let results = f.actions.filter(action => action.type === 'utxos/setManualCoinChoiceResult');
+  assert.deepEqual(results.map(action => [action.payload.requestId, action.payload.status]),
+    [['held-backup', 'committed']]);
+
+  releaseBackup();
+  await running;
+  results = f.actions.filter(action => action.type === 'utxos/setManualCoinChoiceResult');
+  assert.deepEqual(results.map(action => [action.payload.requestId, action.payload.status]),
+    [['held-backup', 'committed']]);
+});
+
 for (const kind of ['Wallet', 'Vault']) for (const options of [
   { bhr: { automaticCloudBackup: false } }, { online: false }, { rejectIncremental: true }, { incrementalError: true },
 ]) test(`${kind}: local manual choice survives backup unavailability ${JSON.stringify(options)}`, async () => {
@@ -137,6 +177,35 @@ test('rejected local persistence never uploads an unapplied coin choice', async 
   await f.run('markUTXOSpendabilityWorker', { originAppId: f.app.id, payload: { wallet: w, txId: coin().txId, vout: 0, spendability: 'doNotSpend' } });
   assert.equal(f.collections.Wallet[0].specs.confirmedUTXOs[0].spendability, 'spendable');
   assert.equal(f.calls.length, 0);
+});
+
+test('post-callback rollback reports local failure and never reports success', async () => {
+  const f = sagaFixture({ failAfterWrite: true }); const w = withCoins(); f.collections.Wallet.push(w);
+  await f.run('markUTXOSpendabilityWorker', { originAppId: f.app.id,
+    payload: { wallet: w, txId: coin().txId, vout: 0, spendability: 'doNotSpend', requestId: 'rollback' } });
+  assert.equal(f.collections.Wallet[0].specs.confirmedUTXOs[0].spendability, 'spendable');
+  const results = f.actions.filter(action => action.type === 'utxos/setManualCoinChoiceResult');
+  assert.deepEqual(results.map(action => action.payload.status), ['localFailure']);
+  assert.equal(f.calls.length, 0);
+});
+
+test('missing and already-set targets retain proof by avoiding a local operation', async () => {
+  const f = sagaFixture(); const w = withCoins(); w.specs.confirmedUTXOs[0] = coin(); f.collections.Wallet.push(w);
+  for (const txId of ['missing', coin().txId]) await f.run('markUTXOSpendabilityWorker', {
+    originAppId: f.app.id, payload: { wallet: w, txId, vout: 0, spendability: 'doNotSpend' },
+  });
+  assert.equal(f.actions.filter(action => action.type === 'invalidateBackupRepair').length, 0);
+});
+
+test('same-account network switch inside the write rolls back and reports stale scope once', async () => {
+  const f = sagaFixture({ switchNetworkDuringWrite: true }); const w = withCoins(); f.collections.Wallet.push(w);
+  await f.run('markUTXOSpendabilityWorker', { originAppId: f.app.id,
+    payload: { wallet: w, txId: coin().txId, vout: 0, spendability: 'doNotSpend',
+      networkType: enums.NetworkType.MAINNET, requestId: 'network-switch' } });
+  assert.equal(f.collections.Wallet[0].specs.confirmedUTXOs[0].spendability, 'spendable');
+  const results = f.actions.filter(action => action.payload?.requestId === 'network-switch');
+  assert.equal(results.length, 1);
+  assert.equal(results[0].payload.status, 'staleTarget');
 });
 
 for (const kind of ['Wallet', 'Vault']) for (const choice of ['doNotSpend', 'spendable']) test(`${kind}: restored manual ${choice} survives real refresh orchestration`, async () => {

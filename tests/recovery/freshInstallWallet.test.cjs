@@ -151,6 +151,55 @@ for (const failure of ['rejectAppWrite', 'rejectWalletWrite', 'rejectKeyWrite'])
   });
 }
 
+for (const staged of [true, false]) {
+  test(`resuming a ${staged ? 'staged' : 'legacy'} named setup with a durable KeeperApp finishes checkpoints`, async () => {
+    let registrationCalls = 0;
+    const f = freshInstallFixture({
+      rejectWalletWrite: true,
+      rejectKeyWrite: true,
+      onRelay: () => { registrationCalls++; },
+    });
+    const firstAccount = { appId: 'existing-A', accountIdentifier: '', realmId: 'keeper.realm' };
+    f.state.account = {
+      ...f.state.account,
+      allAccounts: [firstAccount],
+      tempDetails: { accountIdentifier: 'abc123', realmId: 'keeper.realmabc123',
+        ...(staged && { setupId: 'a'.repeat(32) }) },
+    };
+    f.state.storage.appId = firstAccount.appId;
+    await f.setup();
+    const pendingAppId = f.state.storage.appId;
+    assert.notEqual(pendingAppId, firstAccount.appId);
+    assert.equal(f.writes.filter(({ schema }) => schema === 'KeeperApp').length, 1);
+    assert.deepEqual(f.state.account.allAccounts, [firstAccount]);
+    assert.equal(f.collections.Wallet.length, 0);
+
+    // Authenticated restart routes the same Realm to the worker with no selected account.
+    if (!staged) f.state.login = { pendingSetupResume: 'new' };
+    f.state.storage.appId = '';
+    f.allowWalletWrites();
+    await f.setup();
+    assert.equal(f.state.storage.appId, pendingAppId);
+    assert.equal(f.collections.Wallet.length, 1);
+    assert.equal(f.collections.Signer.length, 0);
+    assert.deepEqual(f.state.account.allAccounts, [firstAccount]);
+    assert.notEqual(f.state.storage.appCreated, true);
+
+    f.state.storage.appId = '';
+    f.allowKeyWrites();
+    await f.setup();
+    assert.equal(f.collections.Wallet.length, 1);
+    assert.equal(f.collections.Signer.length, 1);
+    assert.equal(f.writes.filter(({ schema }) => schema === 'KeeperApp').length, 1);
+    assert.equal(registrationCalls, 1);
+    assert.equal(f.state.account.allAccounts[0], firstAccount);
+    assert.equal(f.state.account.allAccounts[1].appId, pendingAppId);
+    assert.equal(f.state.account.allAccounts[1].realmId, 'keeper.realmabc123');
+    assert.equal(f.state.storage.appCreated, true);
+  });
+
+}
+
 test('retry after key persistence failure preserves the one already-funded default wallet', async () => {
   const f = freshInstallFixture({ rejectKeyWrite: true });
   await f.setup();

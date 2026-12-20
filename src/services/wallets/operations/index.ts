@@ -41,7 +41,6 @@ import {
   NetworkType,
   ScriptTypes,
   SignerType,
-  TransactionType,
   TxPriority,
   VaultType,
 } from '../enums';
@@ -62,6 +61,7 @@ import { store } from 'src/store/store';
 import BIP32Factory from 'bip32';
 const bip32 = BIP32Factory(ecc);
 import bitcoinMessage from 'bitcoinjs-message';
+import { calculateHistoryAmounts, readHistoryPrevout } from './transactionHistory';
 
 bitcoinJS.initEccLib(ecc);
 
@@ -304,22 +304,31 @@ export default class WalletOperations {
     txidToAddress
   ) => {
     // popluate tx-inputs with addresses and values
-    const inputs = tx.vin;
+    if (!tx || typeof tx.txid !== 'string' || !Array.isArray(tx.vin) || !Array.isArray(tx.vout))
+      return undefined;
+    const inputs = tx.vin.map((input) => ({ ...input }));
     for (let index = 0; index < tx.vin.length; index++) {
       const input = inputs[index];
 
-      const inputTx = inputTxs[input.txid];
-      if (inputTx && inputTx.vout[input.vout]) {
-        const vout = inputTx.vout[input.vout];
-        input.addresses = vout.scriptPubKey.addresses;
-        input.value = vout.value;
+      const prevout = readHistoryPrevout(input);
+      if (!prevout) continue;
+      const inputTx = inputTxs?.[prevout.txid];
+      if (Array.isArray(inputTx?.vout)) {
+        const vout = inputTx.vout[prevout.vout];
+        if (
+          vout?.scriptPubKey &&
+          typeof vout.value === 'number' &&
+          (vout.scriptPubKey.addresses === undefined ||
+            Array.isArray(vout.scriptPubKey.addresses))
+        ) {
+          input.addresses = vout.scriptPubKey.addresses || [];
+          input.value = vout.value;
+        }
       }
     }
 
     // calculate cumulative amount and transaction type
     const outputs = tx.vout;
-    let fee = 0; // delta b/w inputs and outputs
-    let amount = 0;
     const senderAddresses = [];
     const recipientAddresses = [];
 
@@ -327,17 +336,8 @@ export default class WalletOperations {
       if (input) {
         if (input.addresses && input.addresses.length > 0) {
           const inputAddress = input.addresses[0];
-          if (
-            externalAddresses[inputAddress] !== undefined ||
-            internalAddresses[inputAddress] !== undefined
-          ) {
-            amount -= input.value;
-          }
-
           senderAddresses.push(inputAddress);
         }
-
-        fee += input.value;
       }
     }
 
@@ -351,23 +351,38 @@ export default class WalletOperations {
           externalAddresses[outputAddress] !== undefined ||
           internalAddresses[outputAddress] !== undefined
         ) {
-          amount += output.value;
-          walletOutputs.push({ address: outputAddress, valueSats: Math.round(output.value * 1e8) });
+          if (
+            typeof output.value === 'number' &&
+            Number.isFinite(output.value) &&
+            output.value >= 0 &&
+            Number.isSafeInteger(Math.round(output.value * 1e8))
+          ) {
+            walletOutputs.push({
+              address: outputAddress,
+              valueSats: Math.round(output.value * 1e8),
+            });
+          }
         }
         recipientAddresses.push(outputAddress);
       }
-
-      fee -= output.value;
     }
+
+    const { amount, fee, transactionType } = calculateHistoryAmounts(
+      inputs,
+      outputs,
+      externalAddresses,
+      internalAddresses
+    );
+    if (amount === undefined) return undefined;
 
     const transaction: Transaction = {
       txid: tx.txid,
       address: txidToAddress[tx.txid],
       confirmations: tx.confirmations && tx.confirmations > 0 ? tx.confirmations : 0,
-      fee: Math.round(fee * 1e8), // Needed since JS sometimes has tiny miscalculation with large decimals
+      fee,
       date: tx.time ? new Date(tx.time * 1000).toUTCString() : new Date(Date.now()).toUTCString(),
-      transactionType: amount > 0 ? TransactionType.RECEIVED : TransactionType.SENT,
-      amount: Math.round(Math.abs(amount) * 1e8),
+      transactionType,
+      amount,
       recipientAddresses,
       senderAddresses,
       blockTime: tx.blocktime,
@@ -417,7 +432,12 @@ export default class WalletOperations {
     const inputTxIds = [];
     for (const txid in txs) {
       if (txidToIndex[txid] !== undefined) continue; // transaction is already present(don't need to reconstruct using inputTxids)
-      for (const vin of txs[txid].vin) inputTxIds.push(vin.txid);
+      if (!Array.isArray(txs[txid]?.vin)) continue;
+      for (const vin of txs[txid].vin) {
+        // Coinbase inputs and malformed outpoints have no previous transaction.
+        const prevout = readHistoryPrevout(vin);
+        if (prevout) inputTxIds.push(prevout.txid);
+      }
     }
     assertCurrentScope?.();
     const inputTxs = await ElectrumClient.getTransactionsById(inputTxIds);
@@ -468,6 +488,9 @@ export default class WalletOperations {
           internalAddresses,
           txidToAddress
         );
+        // A malformed server record must not replace a previously valid wallet
+        // amount with a fabricated zero (or an unsafe Realm integer).
+        if (!transaction || !Number.isSafeInteger(transaction.amount)) continue;
         hasNewUpdates = true;
         newTransactions.push(transaction);
       }

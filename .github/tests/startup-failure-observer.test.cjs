@@ -28,6 +28,17 @@ function store({ getState = () => ({ account: { allAccounts: [] } }), read, obse
       if (name === 'src/services/backup/transport') return { currentBackupAccountSession() { throw new Error('Startup probe must not inspect credential-write sessions'); } };
       if (name === 'src/store/reducers/account') return { updatePasscodeHash() { throw new Error('Startup probe must not mutate credential metadata'); } };
       if (name === './startup-failure-observer') return h.exports;
+      if (name === './credential-record') return {};
+      if (name === './setupIntent') return compile(
+        fs.readFileSync(path.join(root, 'src/storage/setupIntent.ts'), 'utf8'),
+        { require(request) {
+          if (request === './index') return { getString() { throw new Error('Unexpected persistence read'); } };
+          if (request === './pinPersistence') return { ROOT_PERSIST_KEY: 'persist:root' };
+          throw new Error('Unexpected setup intent require');
+        } }
+      ).exports;
+      if (name === './setupIntent') return { isStagedSetup: () => false };
+      if (name === 'buffer') return { Buffer };
       if (name === 'node-rsa') return function NodeRSA() {};
       if (name === '../utils/service-utilities/config') return {};
       throw new Error('Unexpected synthetic require');
@@ -130,7 +141,7 @@ function navigate({ read, replace, current = true, report } = {}) {
   }
   visit(tree); assert.ok(selected);
   const failures = [], flags = [], reads = [], boundaries = [], marker = () => {};
-  const context = { current, readPending: { current: true }, setStartupError: value => flags.push(value),
+  const context = { current, startupAllowed: true, readPending: { current: true }, setStartupError: value => flags.push(value),
     SecureStore: { hasPin(...args) { reads.push(args); return read(); } },
     startupFailureObserver: marker, reportStartupFailure: report || ((...args) => failures.push(args)),
     observeStartupBoundary: (...args) => boundaries.push(args),

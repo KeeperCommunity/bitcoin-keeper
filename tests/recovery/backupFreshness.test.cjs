@@ -95,6 +95,11 @@ function refreshFixture(kind, rejectWrite = false) {
     f.writes.push(schema);
     return rejectWrite ? false : persist(schema, id, patch);
   };
+  const persistWith = f.scope.dbManager.updateObjectByIdWith;
+  f.scope.dbManager.updateObjectByIdWith = (schema, id, transform) => {
+    f.writes.push(schema);
+    return rejectWrite ? false : persistWith(schema, id, transform);
+  };
   vm.runInNewContext(ts.transpileModule(
     functions('src/store/sagas/wallets.ts', ['refreshWalletsWorker']),
     { compilerOptions: { target: ts.ScriptTarget.ES2020 } }

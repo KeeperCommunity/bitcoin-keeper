@@ -1,6 +1,7 @@
 // https://github.com/mrousavy/react-native-mmkv#documentation
 import { createMMKV } from 'react-native-mmkv';
-import { Storage as ReduxPersisStorate } from 'redux-persist';
+import type { Storage as ReduxPersistStorage } from 'redux-persist';
+import { ROOT_PERSIST_KEY, scrubPersistedPinFields } from './pinPersistence';
 
 type KVStore = {
   set: (key: string, value: string | number | boolean) => void;
@@ -11,6 +12,7 @@ type KVStore = {
   contains: (key: string) => boolean;
   remove: (key: string) => boolean;
   clearAll: () => void;
+  trim: () => void;
 };
 
 export const Storage: KVStore = (() => {
@@ -41,18 +43,73 @@ export const deleteItem = (key: string): void => {
 
 export const clearStorage = (): void => Storage.clearAll();
 
-export const reduxStorage: ReduxPersisStorate = {
-  setItem: (key, value) => {
-    Storage.set(key, value);
-    return Promise.resolve(true);
+const PIN_COMPACTION_PENDING = 'migration:pin-compaction-pending';
+let pinCompactionNeeded = false;
+let pinCompactionAttempted = false;
+
+function tryPinCompaction(expectedRoot: string): void {
+  if (pinCompactionAttempted) return;
+  try {
+    if (!Storage.getBoolean(PIN_COMPACTION_PENDING)) return;
+    if (Storage.getString(ROOT_PERSIST_KEY) !== expectedRoot) return;
+    pinCompactionAttempted = true;
+    // Nitro's trim() returns void. Treat an explicit false as failure as well.
+    const result: unknown = Storage.trim();
+    if (result === false || Storage.getString(ROOT_PERSIST_KEY) !== expectedRoot) return;
+    Storage.remove(PIN_COMPACTION_PENDING);
+  } catch {
+    // A native failure leaves the marker for the next launch.
+  }
+}
+
+function writeRoot(value: string): void {
+  if (pinCompactionNeeded) {
+    // Record the need before rewriting the root so a restart can resume compaction.
+    Storage.set(PIN_COMPACTION_PENDING, true);
+    if (Storage.getBoolean(PIN_COMPACTION_PENDING) !== true) {
+      throw new Error('Could not stage persisted PIN cleanup');
+    }
+  }
+  Storage.set(ROOT_PERSIST_KEY, value);
+  if (pinCompactionNeeded) {
+    if (Storage.getString(ROOT_PERSIST_KEY) !== value) {
+      throw new Error('Could not verify persisted PIN cleanup');
+    }
+    pinCompactionNeeded = false;
+  }
+  tryPinCompaction(value);
+}
+
+export const reduxStorage: ReduxPersistStorage = {
+  setItem: async (key, value) => {
+    if (key === ROOT_PERSIST_KEY) {
+      const clean = scrubPersistedPinFields(value);
+      if (clean !== value) pinCompactionNeeded = true;
+      writeRoot(clean);
+    } else {
+      Storage.set(key, value);
+    }
+    return true;
   },
-  getItem: (key) => {
+  getItem: async (key) => {
     const value = Storage.getString(key);
-    return Promise.resolve(value);
+    if (key !== ROOT_PERSIST_KEY || value === undefined) return value;
+
+    const clean = scrubPersistedPinFields(value);
+    if (clean !== value) {
+      pinCompactionNeeded = true;
+      try {
+        writeRoot(clean);
+      } catch {
+        // Rehydrate only the scrubbed state and retry on a later persist write.
+      }
+    } else {
+      tryPinCompaction(clean);
+    }
+    return clean;
   },
-  removeItem: (key) => {
+  removeItem: async (key) => {
     Storage.remove(key);
-    return Promise.resolve();
   },
 };
 

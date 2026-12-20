@@ -1,32 +1,28 @@
-import { NodeDetail } from 'src/services/wallets/interfaces';
+import type { NodeDetail } from 'src/services/wallets/interfaces';
 import { NetworkType } from 'src/services/wallets/enums';
 import { predefinedMainnetNodes, predefinedTestnetNodes } from './predefinedNodes';
 
-const isPredefinedNode = (node: NodeDetail): boolean => {
-  const predefinedNodes =
-    node.networkType === NetworkType.TESTNET ? predefinedTestnetNodes : predefinedMainnetNodes;
+const isPublicDefault = (saved: NodeDetail, candidate: NodeDetail): boolean =>
+  saved.id === candidate.id &&
+  saved.host === candidate.host &&
+  saved.port === candidate.port &&
+  saved.networkType === candidate.networkType &&
+  saved.useSSL === candidate.useSSL &&
+  saved.useKeeperNode === candidate.useKeeperNode &&
+  !saved.tlsCa;
 
-  return predefinedNodes.some(
-    (candidate) =>
-      candidate.id === node.id &&
-      candidate.host === node.host &&
-      candidate.port === node.port &&
-      candidate.useSSL === node.useSSL
-  );
-};
-
-/** Only a selected public server may fail over to other saved public servers. */
+/** A private selection stays isolated. Public failover follows bundled order. */
 export const getFailoverPeers = (nodes: NodeDetail[], selectedPeer: NodeDetail): NodeDetail[] => {
   if (!selectedPeer) return [];
-  if (!isPredefinedNode(selectedPeer)) return [selectedPeer];
+  const predefinedNodes =
+    selectedPeer.networkType === NetworkType.TESTNET ? predefinedTestnetNodes : predefinedMainnetNodes;
+  if (!predefinedNodes.some((node) => isPublicDefault(selectedPeer, node))) return [selectedPeer];
 
-  return [
-    selectedPeer,
-    ...nodes.filter(
-      (node) =>
-        node.networkType === selectedPeer.networkType &&
-        node.id !== selectedPeer.id &&
-        isPredefinedNode(node)
-    ),
-  ];
+  const peers = [selectedPeer];
+  for (const candidate of predefinedNodes) {
+    if (candidate.id === selectedPeer.id) continue;
+    const saved = nodes.find((node) => isPublicDefault(node, candidate));
+    if (saved) peers.push(saved);
+  }
+  return peers;
 };

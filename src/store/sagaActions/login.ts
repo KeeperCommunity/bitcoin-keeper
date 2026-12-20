@@ -1,4 +1,5 @@
 import LoginMethod from 'src/models/enums/LoginMethod';
+import type { BiometricChallenge, CredentialMutation } from 'src/storage/secure-store';
 
 export const STORE_CREDS = 'STORE_CREDS';
 export const CREDS_AUTH = 'CREDS_AUTH';
@@ -11,19 +12,25 @@ export const CREDS_AUTHENTICATED = 'CREDS_AUTHENTICATED';
 export const AUTH_CRED_CHANGED = 'AUTH_CRED_CHANGED';
 export const PIN_CHANGED_FAILED = 'PIN_CHANGED_FAILED';
 
-export const storeCreds = (passcode, callback = null) => ({
+export const storeCreds = (passcode, callback = null, startsForgotRecovery = false) => ({
   type: STORE_CREDS,
   payload: {
     passcode,
     callback,
+    startsForgotRecovery,
   },
 });
 
-export const changeLoginMethod = (method: LoginMethod, pubKey: string = '') => ({
+export const changeLoginMethod = (
+  method: LoginMethod,
+  pubKey = '',
+  origin?: CredentialMutation
+) => ({
   type: CHANGE_LOGIN_METHOD,
   payload: {
     method,
     pubKey,
+    origin,
   },
 });
 
@@ -38,7 +45,8 @@ export const credsAuth = (
   passcode: string,
   method: LoginMethod,
   reLogin?: boolean,
-  appId: string = ''
+  appId: string = '',
+  biometricChallenge?: BiometricChallenge
 ) => ({
   type: CREDS_AUTH,
   payload: {
@@ -46,6 +54,7 @@ export const credsAuth = (
     reLogin,
     method,
     appId,
+    ...(biometricChallenge ? { biometricChallenge } : {}),
   },
 });
 

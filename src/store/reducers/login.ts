@@ -8,6 +8,7 @@ export interface ElectrumClientConnectionStatusPayload {
 
 export const initialState: {
   hasCreds: boolean;
+  pendingSetupResume: null | 'new' | 'restore' | 'forgot';
   isAuthenticated: boolean;
   authenticationFailed: boolean;
   isInitialLogin: boolean;
@@ -36,6 +37,7 @@ export const initialState: {
   hasDeepLink: string | null;
 } = {
   hasCreds: false,
+  pendingSetupResume: null,
   isAuthenticated: false,
   authenticationFailed: false,
   isInitialLogin: false,
@@ -75,6 +77,9 @@ const loginSlice = createSlice({
         storingCreds: false,
         authenticating: false,
       };
+    },
+    setPendingSetupResume: (state, action: PayloadAction<typeof initialState.pendingSetupResume>) => {
+      state.pendingSetupResume = action.payload;
     },
     credsAuthenticated: (state, action: PayloadAction<boolean>) => {
       (state.isAuthenticated = action.payload),
@@ -165,6 +170,7 @@ export const {
   resetCredsChanged,
   pinChangedFailed,
   setCredStored,
+  setPendingSetupResume,
   setupLoading,
   setKey,
   setAppCreationError,

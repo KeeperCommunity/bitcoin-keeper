@@ -62,6 +62,11 @@ import ThemedSvg from 'src/components/ThemedSvg.tsx/ThemedSvg';
 import { setInitialNodesSaved } from 'src/store/reducers/network';
 import { saveBackupMethodByAppId } from 'src/store/sagaActions/account';
 import { currentBackupAccountSession } from 'src/services/backup/transport';
+import {
+  beginBiometricChallenge,
+  cancelBiometricChallenge,
+  type BiometricChallenge,
+} from 'src/storage/secure-store';
 
 const RNBiometrics = new ReactNativeBiometrics();
 
@@ -75,6 +80,7 @@ function LoginScreen({ navigation, route }) {
   const [errMessage, setErrMessage] = useState('');
   const existingFCMToken = useAppSelector((state) => state.notifications.fcmToken);
   const { loginMethod } = useAppSelector((state) => state.settings);
+  const pendingSetupResume = useAppSelector((state) => state.login.pendingSetupResume);
   const torEnbled = false;
   const { appId, failedAttempts, lastLoginFailedAt } = useAppSelector((state) => state.storage);
   const [loggingIn, setLogging] = useState(false);
@@ -83,7 +89,8 @@ function LoginScreen({ navigation, route }) {
   const [incorrectPassword, setIncorrectPassword] = useState(false);
   const [loginData] = useState(getSecurityTip());
   const [torStatus, settorStatus] = useState<TorStatus>(RestClient.getTorStatus());
-  const retryTime = Number((Date.now() - lastLoginFailedAt) / 1000);
+  const cooldownUntil =
+    failedAttempts > 0 ? lastLoginFailedAt + PasswordTimeout(failedAttempts) * 1000 : 0;
   // const isOnPleb = useAppSelector((state) => state.settings.subscription) === SubscriptionTier.L1;
   // const isKeeperPrivate =
   //   useAppSelector((state) => state.settings.subscription) === SubscriptionTier.L4;
@@ -142,32 +149,28 @@ function LoginScreen({ navigation, route }) {
   }, [loggingIn, isBiometric]);
 
   useEffect(() => {
-    const remainingTime = PasswordTimeout(failedAttempts) - retryTime;
-    if (failedAttempts >= 1) {
-      if (retryTime > PasswordTimeout(failedAttempts)) {
-        setCanLogin(true);
+    const remaining = cooldownUntil - Date.now();
+    if (remaining <= 0) {
+      setCanLogin(true);
+      return undefined;
+    }
+    setLoginError(true);
+    setErrMessage(`Please try after ${formatCoolDownTime(PasswordTimeout(failedAttempts))}`);
+    setCanLogin(false);
+    let timer: ReturnType<typeof setTimeout>;
+    const waitForCooldown = () => {
+      const delay = cooldownUntil - Date.now();
+      if (delay > 0) {
+        timer = setTimeout(waitForCooldown, Math.min(delay, 2_147_483_647));
         return;
       }
-
-      setTimeout(() => {
-        setLoginError(true);
-        setErrMessage(`Please try after ${formatCoolDownTime(PasswordTimeout(failedAttempts))}`);
-        setCanLogin(false);
-      }, 100);
-
-      setTimeout(() => {
-        setCanLogin(false);
-      }, 1000);
-
-      setTimeout(() => {
-        setCanLogin(true);
-        setErrMessage('');
-        setLoginError(false);
-      }, remainingTime * 1000);
-    } else {
       setCanLogin(true);
-    }
-  }, [failedAttempts, lastLoginFailedAt]);
+      setErrMessage('');
+      setLoginError(false);
+    };
+    waitForCooldown();
+    return () => clearTimeout(timer);
+  }, [cooldownUntil, failedAttempts]);
 
   useEffect(() => {
     const biometricEnabled =
@@ -193,29 +196,40 @@ function LoginScreen({ navigation, route }) {
     }
     if (biometricAttemptScope.current === scope) return undefined;
 
-    const originAppId = biometricEnabledAppId ?? appId;
+    const originAppId = relogin ? appId : biometricEnabledAppId ?? appId;
+    const purpose = relogin ? 'relogin' : 'login';
     let active = true;
+    let challenge: BiometricChallenge | undefined;
+    let handedOff = false;
+    const isCurrent = () => active && currentBackupAccountSession() === renderedAccountSession;
     const timer = setTimeout(async () => {
-      if (!active || currentBackupAccountSession() !== renderedAccountSession) return;
+      if (!isCurrent()) return;
       biometricAttemptScope.current = scope;
       try {
+        challenge = await beginBiometricChallenge(originAppId, purpose);
+        if (!challenge || !isCurrent()) return;
         const { success, signature } = await RNBiometrics.createSignature({
           promptMessage: 'Authenticate',
-          payload: originAppId,
+          payload: challenge.payload,
           cancelButtonText: common.usePin,
         });
-        if (!active || !success || currentBackupAccountSession() !== renderedAccountSession) return;
+        if (!success || !isCurrent()) return;
+        handedOff = true;
         setIsBiometric(true);
         setLoginModal(true);
         setLogging(true);
         setLoginError(false);
-        dispatch(credsAuth(signature, LoginMethod.BIOMETRIC, false, originAppId));
+        dispatch(credsAuth(signature, LoginMethod.BIOMETRIC, relogin, originAppId, challenge));
       } catch {
         // A failed/cancelled native prompt leaves PIN login available.
+        handedOff = false;
+      } finally {
+        if (!handedOff) cancelBiometricChallenge(challenge);
       }
     }, 200);
     return () => {
       active = false;
+      if (!handedOff) cancelBiometricChallenge(challenge);
       clearTimeout(timer);
     };
   }, [
@@ -229,6 +243,7 @@ function LoginScreen({ navigation, route }) {
     loggingIn,
     loginMethod,
     renderedAccountSession,
+    relogin,
   ]);
 
   useEffect(() => {
@@ -314,6 +329,13 @@ function LoginScreen({ navigation, route }) {
           params: { isAuthenticated: true },
           merge: true,
         });
+      } else if (pendingSetupResume === 'restore' || pendingSetupResume === 'forgot') {
+        navigation.reset({
+          index: 0,
+          routes: [{ name: 'EnterSeedScreen', params: { isForgot: pendingSetupResume === 'forgot' } }],
+        });
+      } else if (pendingSetupResume === 'new') {
+        navigation.reset({ index: 0, routes: [{ name: 'NewKeeperApp' }] });
       } else if (appId !== '') {
         updateFCM();
         navigation.replace('App');
@@ -321,6 +343,7 @@ function LoginScreen({ navigation, route }) {
         navigation.reset({ index: 0, routes: [{ name: 'NewKeeperApp' }] });
       }
       dispatch(credsAuthenticated(false));
+      if (pendingSetupResume) return;
       try {
         const res = await Relay.getAccountManagerDetails(appId);
         dispatch(setAccountManagerDetails(res || null));
@@ -463,6 +486,8 @@ function LoginScreen({ navigation, route }) {
     );
   }
 
+  const inlineError = loginError ? errMessage : '';
+
   return (
     <Box style={styles.content} safeAreaTop backgroundColor={slider_background}>
       <Box flex={1}>
@@ -486,12 +511,15 @@ function LoginScreen({ navigation, route }) {
                 />
               </Box>
             </Box>
-            <Box>
-              {loginError && (
-                <Text style={styles.errorMessage} color={`${colorMode}.error`}>
-                  {errMessage}
-                </Text>
-              )}
+            <Box collapsable={false}>
+              <Text
+                style={inlineError ? styles.errorMessage : styles.emptyErrorMessage}
+                color={`${colorMode}.error`}
+                accessible={!!inlineError}
+                accessibilityLabel={inlineError || undefined}
+              >
+                {inlineError}
+              </Text>
             </Box>
           </Box>
           {!canLogin && (
@@ -514,11 +542,15 @@ function LoginScreen({ navigation, route }) {
           <Box style={styles.btnWrapper}>
             <Buttons
               primaryCallback={() => {
+                if (!canLogin || Date.now() < cooldownUntil || loggingIn || passcode.length !== 4)
+                  return;
                 setLoginError(false);
                 setLogging(true);
               }}
               primaryText={common.proceed}
-              primaryDisable={passcode.length !== 4}
+              primaryDisable={
+                !canLogin || Date.now() < cooldownUntil || loggingIn || passcode.length !== 4
+              }
               primaryBackgroundColor={login_button_backGround}
               primaryTextColor={login_button_text_color}
               fullWidth
@@ -661,6 +693,7 @@ const styles = StyleSheet.create({
     flex: 1,
     padding: 10,
   },
+  emptyErrorMessage: { height: 0 },
   errorMessage: {
     fontStyle: 'italic',
     fontSize: 12,

@@ -19,6 +19,8 @@ import { setIsInitialLogin } from 'src/store/reducers/login';
 import Buttons from 'src/components/Buttons';
 import PinDotView from 'src/components/AppPinInput/PinDotView';
 import ReactNativeBiometrics from 'react-native-biometrics';
+import { captureCredentialMutation } from 'src/storage/secure-store';
+import { currentBackupAccountSession } from 'src/services/backup/transport';
 import LoginMethod from 'src/models/enums/LoginMethod';
 import useToastMessage from 'src/hooks/useToastMessage';
 import Fonts from 'src/constants/Fonts';
@@ -142,7 +144,7 @@ export default function CreatePin(props) {
 
   const handleNext = () => {
     dispatch(setIsInitialLogin(true));
-    dispatch(storeCreds(createPin, (error: string) => showToast(error)));
+    dispatch(storeCreds(createPin, (error: string) => showToast(error), !!isForgot));
     setCreatePassword(false);
   };
 
@@ -168,28 +170,38 @@ export default function CreatePin(props) {
     );
   }
 
+  const selectedAppId = useAppSelector((state) => state.storage.appId);
+  const enrollmentPending = useRef(false);
   const onChangeLoginMethod = async () => {
+    if (enrollmentPending.current) return;
+    enrollmentPending.current = true;
+    const session = currentBackupAccountSession();
+    const isCurrent = () => session === currentBackupAccountSession();
     try {
       const { available } = await RNBiometrics.isSensorAvailable();
+      if (!isCurrent()) return;
       if (available) {
         if (loginMethod === LoginMethod.PIN) {
-          const { keysExist } = await RNBiometrics.biometricKeysExist();
-          if (keysExist) {
-            await RNBiometrics.deleteKeys();
-          }
-
+          const origin = await captureCredentialMutation(selectedAppId || undefined);
+          if (!origin || !isCurrent()) return;
           const { success } = await RNBiometrics.simplePrompt({
             promptMessage: errorText.confirmIdentity,
           });
 
+          if (!isCurrent()) return;
           if (success) {
+            const { keysExist } = await RNBiometrics.biometricKeysExist();
+            if (!isCurrent()) return;
+            if (keysExist) await RNBiometrics.deleteKeys();
+            if (!isCurrent()) return;
             const { publicKey } = await RNBiometrics.createKeys();
-            dispatch(changeLoginMethod(LoginMethod.BIOMETRIC, publicKey));
-            props.navigation.replace('OnBoardingSlides');
+            if (!isCurrent()) return;
+            dispatch(changeLoginMethod(LoginMethod.BIOMETRIC, publicKey, origin));
+            if (isCurrent()) props.navigation.replace('OnBoardingSlides');
           } else {
             showToast(errorText.biometicAuthFailed, <ToastErrorIcon />);
             setTimeout(() => {
-              props.navigation.replace('OnBoardingSlides');
+              if (isCurrent()) props.navigation.replace('OnBoardingSlides');
             }, 2000);
           }
         } else {
@@ -198,15 +210,18 @@ export default function CreatePin(props) {
       } else {
         showToast(errorText.biometricNotEnabled, <ToastErrorIcon />);
         setTimeout(() => {
-          props.navigation.replace('OnBoardingSlides');
+          if (isCurrent()) props.navigation.replace('OnBoardingSlides');
         }, 2000);
       }
     } catch (error) {
+      if (!isCurrent()) return;
       console.log(error);
       showToast(errorText.errorWithBiometrics, <ToastErrorIcon />);
       setTimeout(() => {
-        props.navigation.replace('OnBoardingSlides');
+        if (isCurrent()) props.navigation.replace('OnBoardingSlides');
       }, 2000);
+    } finally {
+      enrollmentPending.current = false;
     }
   };
 

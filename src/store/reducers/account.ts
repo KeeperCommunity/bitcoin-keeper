@@ -2,17 +2,19 @@ import { createSlice, PayloadAction } from '@reduxjs/toolkit';
 import { BackupType } from 'src/models/enums/BHR';
 import { NetworkType } from 'src/services/wallets/enums';
 
-export type AccountWithoutHash = {
+export type Account = Pick<TempDetails, 'realmId' | 'accountIdentifier'> & {
   isDefault: boolean;
   appId: string;
 };
 
-export type Account = AccountWithoutHash & tempDetails;
-
-export type tempDetails = {
-  hash: string;
+export type TempDetails = {
   realmId: string;
   accountIdentifier: string;
+  setupId?: string;
+  startsForgotRecovery?: true;
+  unwritten?: true;
+  recoveryMode?: 'restore' | 'forgot';
+  recoveryAppId?: string;
 };
 
 export type ConciergeUsers = {
@@ -48,7 +50,7 @@ export type personalBackupPasswordByAppId = {
 
 const initialState: {
   allAccounts: Account[];
-  tempDetails: tempDetails;
+  tempDetails: TempDetails;
   conciergeUsers: ConciergeUsers;
   biometricEnabledAppId: string;
   backupMethodByAppId: BackupMethodByAppId;
@@ -81,7 +83,6 @@ const accountSlice = createSlice({
         // appId already exists, user is recovering existing account, overwrite existing with new credentials
         state.allAccounts[index] = {
           ...state.allAccounts[index],
-          hash: state.tempDetails.hash,
           realmId: state.tempDetails.realmId,
           accountIdentifier: state.tempDetails.accountIdentifier,
           isDefault: state.allAccounts.length === 0,
@@ -89,7 +90,6 @@ const accountSlice = createSlice({
       } else {
         const account = {
           appId: action.payload,
-          hash: state.tempDetails.hash,
           realmId: state.tempDetails.realmId,
           accountIdentifier: state.tempDetails.accountIdentifier,
           isDefault: state.allAccounts.length === 0,
@@ -98,18 +98,14 @@ const accountSlice = createSlice({
       }
       state.tempDetails = null;
     },
-    setTempDetails: (state, action: PayloadAction<tempDetails>) => {
-      state.tempDetails = action.payload;
+    setTempDetails: (state, action: PayloadAction<TempDetails>) => {
+      const { realmId, accountIdentifier, setupId, startsForgotRecovery, recoveryMode, recoveryAppId, unwritten } = action.payload;
+      state.tempDetails = { realmId, accountIdentifier, ...(setupId && { setupId }), ...(startsForgotRecovery && { startsForgotRecovery }),
+        ...(recoveryMode && { recoveryMode }), ...(recoveryAppId && { recoveryAppId }),
+        ...(unwritten === true && { unwritten }) };
     },
     resetTempDetails: (state) => {
       state.tempDetails = null;
-    },
-    updatePasscodeHash: (state, action: PayloadAction<{ newHash: string; appId: string }>) => {
-      state.allAccounts.forEach((account) => {
-        if (account.appId === action.payload.appId) {
-          account.hash = action.payload.newHash;
-        }
-      });
     },
     addConciergeUserToAccount: (
       state,
@@ -189,7 +185,6 @@ export const {
   addAccount,
   setTempDetails,
   resetTempDetails,
-  updatePasscodeHash,
   addConciergeUserToAccount,
   setBiometricEnabledAppId,
   updateBackupMethodByAppId,

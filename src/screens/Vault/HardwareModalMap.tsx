@@ -1,7 +1,7 @@
 // /* eslint-disable no-case-declarations */
 
 /* eslint-disable no-case-declarations */
-import React, { useCallback, useContext, useEffect, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import * as bip39 from 'bip39';
 import moment from 'moment';
 import {
@@ -44,7 +44,7 @@ import { getJadeDetails } from 'src/hardware/jade';
 import { getKeystoneDetails, getKeystoneDetailsFromFile } from 'src/hardware/keystone';
 import { getPassportDetails } from 'src/hardware/passport';
 import { getSeedSignerDetails } from 'src/hardware/seedsigner';
-import { hash512 } from 'src/utils/service-utilities/encryption';
+import { currentBackupAccountSession } from 'src/services/backup/transport';
 import { useAppSelector } from 'src/store/hooks';
 import { useDispatch } from 'react-redux';
 import useToastMessage from 'src/hooks/useToastMessage';
@@ -837,7 +837,7 @@ function PasswordEnter({
   primaryMnemonic,
   navigation,
   dispatch,
-  pinHash,
+  appId,
   isHealthcheck,
   signer,
   close,
@@ -847,7 +847,7 @@ function PasswordEnter({
   primaryMnemonic;
   navigation;
   dispatch;
-  pinHash;
+  appId: string;
   isHealthcheck?;
   signer?;
   close?;
@@ -861,19 +861,41 @@ function PasswordEnter({
   const { translations } = useContext(LocalizationContext);
   const { error: errorTranslations } = translations;
 
-  const addMobileKeyWithProgress = () => {
-    setInProgress(true);
-  };
+  const origin = useRef({ appId, session: currentBackupAccountSession() }).current;
+  const auth = useRef({ active: false, pending: false, complete: false }).current;
+  const isCurrent = () =>
+    auth.active && origin.appId === appId && origin.session === currentBackupAccountSession();
   useEffect(() => {
-    if (inProgress) {
-      isHealthcheck ? verifyMobileKey() : addMobileKey();
-    }
-  }, [inProgress]);
-  const addMobileKey = async () => {
+    auth.active = true;
+    return () => {
+      auth.active = false;
+    };
+  }, []);
+
+  const addMobileKeyWithProgress = async () => {
+    if (auth.pending || auth.complete || !isCurrent() || password.length !== 4) return;
+    auth.pending = true;
+    setInProgress(true);
     try {
-      const currentPinHash = hash512(password);
-      if (currentPinHash === pinHash) {
+      const verified = await SecureStore.verifySelectedPin(password, appId);
+      if (!isCurrent()) return;
+      if (!verified) {
+        showToast(errorTranslations.incorrectPassword, <ToastErrorIcon />);
+      } else if (isHealthcheck) {
+        auth.complete = true;
+        dispatch(
+          healthCheckStatusUpdate([
+            {
+              signerId: signer.masterFingerprint,
+              status: hcStatusType.HEALTH_CHECK_SUCCESSFULL,
+            },
+          ])
+        );
+        showToast(errorTranslations.MobileKeyVerified, <TickIcon />);
+      } else {
         const { signer } = await setupMobileKey({ primaryMnemonic, isMultisig });
+        if (!isCurrent()) return;
+        auth.complete = true;
         dispatch(addSigningDevice([signer]));
         const navigationState = addSignerFlow
           ? {
@@ -885,52 +907,20 @@ function PasswordEnter({
               merge: true,
               params: { addedSigner: signer },
             };
-        navigation.dispatch(CommonActions.navigate(navigationState));
-        setInProgress(false);
-        close();
-      } else {
-        setInProgress(false);
-        showToast(errorTranslations.incorrectPassword, <ToastErrorIcon />);
-        close();
+        if (isCurrent()) navigation.dispatch(CommonActions.navigate(navigationState));
       }
+      if (isCurrent()) close();
     } catch (error) {
-      setInProgress(false);
+      if (!isCurrent()) return;
       if (error instanceof HWError) {
         showToast(error.message, <ToastErrorIcon />);
-      } else if (error.toString() === 'Error') {
-        /* empty */
-      } else captureError(error);
-    }
-  };
-
-  const verifyMobileKey = () => {
-    try {
-      const currentPinHash = hash512(password);
-      if (currentPinHash === pinHash) {
-        dispatch(
-          healthCheckStatusUpdate([
-            {
-              signerId: signer.masterFingerprint,
-              status: hcStatusType.HEALTH_CHECK_SUCCESSFULL,
-            },
-          ])
-        );
-        showToast(errorTranslations.MobileKeyVerified, <TickIcon />);
-        setInProgress(false);
-        close();
-      } else {
-        setInProgress(false);
-        showToast(errorTranslations.incorrectPassword, <ToastErrorIcon />);
-        close();
+        if (isHealthcheck) close();
+      } else if (error.toString() !== 'Error') {
+        captureError(error);
       }
-    } catch (error) {
-      setInProgress(false);
-      if (error instanceof HWError) {
-        showToast(error.message, <ToastErrorIcon />);
-        close();
-      } else if (error.toString() === 'Error') {
-        /* empty */
-      } else captureError(error);
+    } finally {
+      auth.pending = false;
+      if (auth.active) setInProgress(false);
     }
   };
   const onPressNumber = (text) => {
@@ -969,6 +959,7 @@ function PasswordEnter({
           ) : (
             <Buttons
               primaryCallback={addMobileKeyWithProgress}
+              primaryDisable={password.length !== 4}
               primaryText="Confirm"
               primaryLoading={inProgress}
             />
@@ -1039,7 +1030,6 @@ function HardwareModalMap({
   );
 
   const appId = useAppSelector((state) => state.storage.appId);
-  const { pinHash } = useAppSelector((state) => state.storage);
   const isHealthcheck = mode === InteracationMode.HEALTH_CHECK;
   const isIdentification = mode === InteracationMode.IDENTIFICATION;
   const isCanaryAddition = mode === InteracationMode.CANARY_ADDITION;
@@ -1838,45 +1828,76 @@ function HardwareModalMap({
     }
   };
 
+  const biometricAuthInFlight = useRef(false);
+  const biometricActive = useRef(false);
+  const biometricChallenge = useRef<SecureStore.BiometricChallenge | undefined>(undefined);
+  useEffect(() => {
+    biometricActive.current = true;
+    return () => {
+      biometricActive.current = false;
+      SecureStore.cancelBiometricChallenge(biometricChallenge.current);
+    };
+  }, []);
   const biometricAuth = async (isMultisig) => {
-    if (loginMethod === LoginMethod.BIOMETRIC) {
-      try {
-        setInProgress(true);
-        setTimeout(async () => {
-          const { success, signature } = await RNBiometrics.createSignature({
-            promptMessage: 'Authenticate',
-            payload: appId,
-            cancelButtonText: 'Use PIN',
-          });
-          if (success) {
-            setInProgress(false);
-            const res = await SecureStore.verifyBiometricAuth(signature, appId);
-            if (res.success) {
-              const { signer, key } = await setupMobileKey({ primaryMnemonic, isMultisig });
-              dispatch(addSigningDevice([signer]));
-              const navigationState = addSignerFlow
-                ? {
-                    name: 'Home',
-                    params: { selectedOption: 'Keys', addedSigner: signer },
-                  }
-                : {
-                    name: 'AddSigningDevice',
-                    merge: true,
-                    params: { addedSigner: signer },
-                  };
-              navigation.dispatch(CommonActions.navigate(navigationState));
-            } else {
-              showToast(errorText.incorrectPassword, <ToastErrorIcon />);
-            }
-          }
-        }, 200);
-      } catch (error) {
-        setInProgress(false);
-        captureError(error);
-      }
-    } else {
+    if (loginMethod !== LoginMethod.BIOMETRIC) {
       setInProgress(false);
       setPasswordModal(true);
+      return;
+    }
+    if (biometricAuthInFlight.current) return;
+    biometricAuthInFlight.current = true;
+    const session = currentBackupAccountSession();
+    const isCurrent = () => biometricActive.current && session === currentBackupAccountSession();
+    setInProgress(true);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      if (!isCurrent()) return;
+      const challenge = await SecureStore.beginBiometricChallenge(appId, 'add-mobile-key');
+      biometricChallenge.current = challenge;
+      if (!isCurrent()) return;
+      if (!challenge) {
+        setPasswordModal(true);
+        return;
+      }
+      const { success, signature } = await RNBiometrics.createSignature({
+        promptMessage: 'Authenticate',
+        payload: challenge.payload,
+        cancelButtonText: 'Use PIN',
+      });
+      if (!isCurrent()) return;
+      if (!success) {
+        setPasswordModal(true);
+        return;
+      }
+      const verified = await SecureStore.verifySelectedBiometric(
+        signature,
+        appId,
+        challenge,
+        'add-mobile-key'
+      );
+      if (!isCurrent()) return;
+      if (!verified) {
+        showToast(errorText.incorrectPassword, <ToastErrorIcon />);
+        setPasswordModal(true);
+        return;
+      }
+      const { signer } = await setupMobileKey({ primaryMnemonic, isMultisig });
+      if (!isCurrent()) return;
+      dispatch(addSigningDevice([signer]));
+      const navigationState = addSignerFlow
+        ? { name: 'Home', params: { selectedOption: 'Keys', addedSigner: signer } }
+        : { name: 'AddSigningDevice', merge: true, params: { addedSigner: signer } };
+      if (isCurrent()) navigation.dispatch(CommonActions.navigate(navigationState));
+    } catch (error) {
+      if (isCurrent()) {
+        setPasswordModal(true);
+        captureError(error);
+      }
+    } finally {
+      SecureStore.cancelBiometricChallenge(biometricChallenge.current);
+      biometricChallenge.current = undefined;
+      biometricAuthInFlight.current = false;
+      if (biometricActive.current) setInProgress(false);
     }
   };
 
@@ -2370,21 +2391,19 @@ function HardwareModalMap({
         subTitle={signerText.enterPassDesp}
         textColor={`${colorMode}.textGreen`}
         subTitleColor={`${colorMode}.modalSubtitleBlack`}
-        Content={() =>
-          PasswordEnter({
-            primaryMnemonic,
-            navigation,
-            dispatch,
-            pinHash,
-            isHealthcheck,
-            signer,
-            close: () => {
-              setPasswordModal(false);
-            },
-            isMultisig,
-            addSignerFlow,
-          })
-        }
+        Content={() => (
+          <PasswordEnter
+            primaryMnemonic={primaryMnemonic}
+            navigation={navigation}
+            dispatch={dispatch}
+            appId={appId}
+            isHealthcheck={isHealthcheck}
+            signer={signer}
+            close={() => setPasswordModal(false)}
+            isMultisig={isMultisig}
+            addSignerFlow={addSignerFlow}
+          />
+        )}
       />
       <KeeperModal
         visible={

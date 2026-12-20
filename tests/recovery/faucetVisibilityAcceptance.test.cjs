@@ -84,6 +84,13 @@ function faucetFixture(balanceOnAttempt) {
     writes.push({ schema, balance: patch.specs.balances.unconfirmed });
     return originalUpdate(schema, id, patch);
   };
+  const originalUpdateWith = f.scope.dbManager.updateObjectByIdWith;
+  f.scope.dbManager.updateObjectByIdWith = (schema, id, transform) =>
+    originalUpdateWith(schema, id, (object) => {
+      const patch = transform(object);
+      writes.push({ schema, balance: patch.specs.balances.unconfirmed });
+      return patch;
+    });
   vm.runInNewContext(ts.transpileModule(
     functions('src/store/sagas/wallets.ts', ['refreshWalletsWorker', 'testcoinsWorker']),
     { compilerOptions: { target: ts.ScriptTarget.ES2020 } }

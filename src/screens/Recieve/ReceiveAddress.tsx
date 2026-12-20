@@ -2,6 +2,8 @@ import React, { useContext } from 'react';
 import { Box, Pressable, useColorMode } from '@gluestack-ui/themed-native-base';
 import CopyIcon from 'src/assets/images/copy.svg';
 import CopyIconWhite from 'src/assets/images/copy-white.svg';
+import ShareIcon from 'src/assets/images/share-arrow-green.svg';
+import ShareIconWhite from 'src/assets/images/share-arrow-white.svg';
 import { Share, StyleSheet } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import useToastMessage from 'src/hooks/useToastMessage';
@@ -12,7 +14,7 @@ import Text from 'src/components/KeeperText';
 import { captureError } from 'src/services/sentry';
 
 type Props = {
-  address: string;
+  address: string | null;
 };
 
 function ReceiveAddress({ address }: Props) {
@@ -20,7 +22,9 @@ function ReceiveAddress({ address }: Props) {
   const { showToast } = useToastMessage();
 
   const { translations } = useContext(LocalizationContext);
-  const { wallet: walletTranslation } = translations;
+  const { wallet: walletTranslation, common } = translations;
+
+  if (!address) return null;
 
   const shareAddress = async () => {
     try {
@@ -31,28 +35,35 @@ function ReceiveAddress({ address }: Props) {
   };
 
   return (
-    <Pressable
-      onPress={() => {
-        Clipboard.setString(address);
-        showToast(walletTranslation.addressCopied, <TickIcon />);
-      }}
+    <Box
       backgroundColor={`${colorMode}.seashellWhite`}
       style={styles.container}
       borderColor={`${colorMode}.dullGreyBorder`}
     >
-      <Box style={styles.textContainer}>
+      <Pressable
+        accessibilityRole="button"
+        testID="btn_copy_address"
+        style={styles.copyButton}
+        onPress={() => {
+          Clipboard.setString(address);
+          showToast(walletTranslation.addressCopied, <TickIcon />);
+        }}
+      >
         <Text color={`${colorMode}.GreyText`} style={styles.value}>
           {address}
         </Text>
-      </Box>
+        {colorMode === 'light' ? <CopyIcon /> : <CopyIconWhite />}
+      </Pressable>
       <Pressable
-        testID={`btn_copyToClipboard${address}`}
+        accessibilityRole="button"
+        accessibilityLabel={common.share}
+        testID="btn_share_address"
         style={styles.iconContainer}
         onPress={shareAddress}
       >
-        {colorMode === 'light' ? <CopyIcon /> : <CopyIconWhite />}
+        {colorMode === 'light' ? <ShareIcon /> : <ShareIconWhite />}
       </Pressable>
-    </Pressable>
+    </Box>
   );
 }
 
@@ -69,6 +80,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: wp(6),
   },
   value: {
+    flex: 1,
+    marginRight: wp(6),
     fontSize: 12,
     lineHeight: 18,
   },
@@ -80,8 +93,11 @@ const styles = StyleSheet.create({
     width: wp(42),
     height: hp(42),
   },
-  textContainer: {
-    width: '80%',
+  copyButton: {
+    flex: 1,
+    minHeight: hp(42),
+    flexDirection: 'row',
+    alignItems: 'center',
     paddingHorizontal: 10,
   },
 });

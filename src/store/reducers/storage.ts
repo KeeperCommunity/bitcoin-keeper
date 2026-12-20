@@ -29,7 +29,6 @@ const initialState: {
   appId: string;
   failedAttempts: number;
   lastLoginFailedAt: number;
-  pinHash: string;
   appVersion: string;
   inheritanceRequestId: string;
   inheritanceOTBRequestId: string;
@@ -51,7 +50,6 @@ const initialState: {
   appId: '',
   failedAttempts: 0,
   lastLoginFailedAt: null,
-  pinHash: '',
   appVersion: '',
   inheritanceRequestId: '',
   inheritanceOTBRequestId: '',
@@ -103,9 +101,6 @@ const storageSlice = createSlice({
     increasePinFailAttempts: (state) => {
       state.failedAttempts += 1;
       state.lastLoginFailedAt = Date.now();
-    },
-    setPinHash: (state, action: PayloadAction<string>) => {
-      state.pinHash = action.payload;
     },
     setAppVersion: (state, action: PayloadAction<string>) => {
       state.appVersion = action.payload;
@@ -200,7 +195,6 @@ const storageSlice = createSlice({
 export const {
   setAppId,
   increasePinFailAttempts,
-  setPinHash,
   setAppVersion,
   updateLastVisitedTimestamp,
   setDontShowConceirgeOnboarding,

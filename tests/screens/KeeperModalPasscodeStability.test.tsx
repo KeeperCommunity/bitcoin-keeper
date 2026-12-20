@@ -21,6 +21,15 @@ jest.mock('src/store/hooks', () => ({
   useAppDispatch: () => mockDispatch,
   useAppSelector: (select) => select(mockState),
 }));
+jest.mock('src/services/backup/transport', () => ({
+  currentBackupAccountSession: () => 1,
+}));
+jest.mock('src/storage/secure-store', () => ({
+  checkSelectedPin: jest.fn(),
+  verifySelectedBiometric: jest.fn(),
+  beginBiometricChallenge: jest.fn(),
+  cancelBiometricChallenge: jest.fn(),
+}));
 jest.mock('src/context/Localization/LocContext', () => ({
   LocalizationContext: require('react').createContext({
     translations: { common: { proceed: 'Proceed' }, login: { Incorrect: 'Incorrect PIN' }, error: {} },

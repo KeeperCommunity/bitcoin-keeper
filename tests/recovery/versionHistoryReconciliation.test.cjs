@@ -54,7 +54,7 @@ function fixture(options = {}) {
       defaultWalletCreated: {},
     },
     account: {
-      allAccounts: [{ hash: 'fixture-hash', appId: 'A', realmId: 'fixture.realm', accountIdentifier: '' }],
+      allAccounts: [{ appId: 'A', realmId: 'fixture.realm', accountIdentifier: '' }],
       backupMethodByAppId: {},
     },
   };
@@ -101,9 +101,14 @@ function fixture(options = {}) {
     currentBackupAccountSession: () => state.session,
     captureBackupWriteIntent: () => undefined,
     LoginMethod: { PIN: 'PIN' },
-    hash512: () => 'fixture-hash',
-    decrypt: () => 'fixture-key',
-    SecureStore: { fetch: () => ({ encryptedKey: 'fixture-ciphertext', account: { ...state.account.allAccounts[0] } }) },
+    SecureStore: {
+      unlockWithPin: () => ({
+        key: 'a'.repeat(64),
+        account: { ...state.account.allAccounts[0] },
+        isCurrent: async () => true,
+      }),
+      migrateCredential: async () => undefined,
+    },
     stringToArrayBuffer: () => new Uint8Array([1]),
     DeviceInfo: { getVersion: () => '2.6.4', getBuildNumber: () => options.build ?? '620' },
     console: { log() {} },
@@ -136,8 +141,7 @@ function fixture(options = {}) {
     'setRecepitVerificationError',
     'setRecepitVerificationFailed',
     'setupLoading',
-    'setKey',
-    'setPinHash',
+    'setKey', 'setAppCreated', 'setPendingSetupResume',
     'migrateLegacyAutomaticCloudBackup',
     'setAppId',
     'setTempDetails',
@@ -178,7 +182,7 @@ function fixture(options = {}) {
     state.upgrades.push(plain(action));
     return yield* productionUpgrade(action);
   };
-  vm.runInContext(declarations('src/store/sagas/login.ts', ['credentialsAuthWorker']), scope);
+  vm.runInContext(declarations('src/store/sagas/login.ts', ['loginAttempt', 'credentialsAuthWorker']), scope);
   const login = () =>
     runSaga(
       { getState: () => state, dispatch: (action) => state.actions.push(action), onError() {} },

@@ -26,7 +26,7 @@ import {
   IMPORT_LABELS,
   MARK_UTXO_SPENDABILITY,
 } from '../sagaActions/utxos';
-import { resetState, setSyncingUTXOError, setSyncingUTXOs } from '../reducers/utxos';
+import { resetState, setManualCoinChoiceResult, setSyncingUTXOError, setSyncingUTXOs } from '../reducers/utxos';
 import {
   setServerBackupFailed,
   updateAppImageWorker,
@@ -78,17 +78,35 @@ function persistSpendabilityForOrigin(
   originAppId: string,
   schema: RealmSchema,
   id: string,
-  specs: any,
+  txId: string,
+  vout: number,
+  spendability: UTXOSpendability,
+  networkType: NetworkType,
   accountSession?: number,
   operation?: BackupLocalOperation
 ) {
-  if (!operation || !currentOriginApp(originAppId)) return { committed: false };
-  if (accountSession !== undefined && accountSession !== currentBackupAccountSession()) return { committed: false };
-  return commitBackupLocalOperation(operation, (rawRealm) => {
+  let failureStatus: 'staleTarget' | 'localFailure' = 'localFailure';
+  if (!operation) return { committed: false, failureStatus };
+  const commit = commitBackupLocalOperation(operation, (rawRealm) => {
+    const app: any = rawRealm.objectForPrimaryKey(RealmSchema.KeeperApp, originAppId);
     const wallet: any = rawRealm.objectForPrimaryKey(schema, id);
-    if (!wallet) throw new Error('Wallet no longer exists');
+    if (!app || !wallet || store.getState().storage.appId !== originAppId ||
+      store.getState().settings.bitcoinNetworkType !== networkType ||
+      (wallet.networkType && wallet.networkType !== networkType) ||
+      (accountSession !== undefined && accountSession !== currentBackupAccountSession())) {
+      failureStatus = 'staleTarget';
+      throw new Error('Manual coin choice scope changed');
+    }
+    const specs = (getJSONFromRealmObject(wallet) as unknown as Wallet | Vault).specs;
+    const coin = [...(specs.confirmedUTXOs || []), ...(specs.unconfirmedUTXOs || [])]
+      .find((item: any) => item.txId === txId && item.vout === vout);
+    if (!coin || (coin.isManualOverride && coin.spendability === spendability))
+      throw new Error('Manual coin choice is no longer writable');
+    coin.spendability = spendability;
+    coin.isManualOverride = true;
     wallet.specs = specs;
   });
+  return { ...commit, failureStatus };
 }
 
 function* backupCommittedLabels(
@@ -402,49 +420,61 @@ export function* markUTXOSpendabilityWorker({
     txId: string;
     vout: number;
     spendability: UTXOSpendability;
+    networkType?: NetworkType;
+    requestId?: string;
   };
   originAppId?: string;
   originBackupAccountSession?: number;
   originBackupWriteIntent?: BackupWriteIntent;
 }) {
+  const { wallet, txId, vout, spendability } = payload;
+  const requestSession = originBackupAccountSession ?? currentBackupAccountSession();
+  const networkType = payload.networkType ?? wallet.networkType ??
+    store.getState().settings.bitcoinNetworkType;
+  const requestId = payload.requestId ?? `${wallet.id}:${txId}:${vout}:${requestSession}`;
+  let status: 'committed' | 'alreadySet' | 'staleTarget' | 'localFailure' = 'localFailure';
+  const shouldReport = !!originAppId;
+  let resultReported = false;
   try {
     if (!originAppId) return;
-    const requestSession = originBackupAccountSession ?? currentBackupAccountSession();
-    if (requestSession !== currentBackupAccountSession()) return;
-    if (!currentOriginApp(originAppId)) return;
-    const operation = beginBackupLocalOperation(originAppId, originBackupWriteIntent, requestSession);
-    const { wallet, txId, vout, spendability } = payload;
-
-    const schema = wallet.entityKind === EntityKind.VAULT ? RealmSchema.Vault : RealmSchema.Wallet;
-
-    const storedWallet: any = yield call(dbManager.getObjectById, schema, wallet.id);
-    if (!storedWallet) return;
-
-    // Deep plain-JS copy so Realm embedded lists are proper arrays
-    const walletJSON = getJSONFromRealmObject(storedWallet) as unknown as Wallet | Vault;
-    const specs = walletJSON.specs;
-    const allUTXOArrays: Array<'confirmedUTXOs' | 'unconfirmedUTXOs'> = [
-      'confirmedUTXOs',
-      'unconfirmedUTXOs',
-    ];
-    let changed = false;
-
-    for (const arrayKey of allUTXOArrays) {
-      const utxoArray: any[] = specs[arrayKey] || [];
-      const idx = utxoArray.findIndex((u: any) => u.txId === txId && u.vout === vout);
-      if (idx !== -1) {
-        if (utxoArray[idx].isManualOverride && utxoArray[idx].spendability === spendability) return;
-        utxoArray[idx] = { ...utxoArray[idx], spendability, isManualOverride: true };
-        changed = true;
-        break;
-      }
+    if (requestSession !== currentBackupAccountSession() || !currentOriginApp(originAppId) ||
+      !networkType || store.getState().settings.bitcoinNetworkType !== networkType ||
+      (wallet.networkType && wallet.networkType !== networkType)) {
+      status = 'staleTarget';
+      return;
     }
 
-    if (!changed) return;
+    const schema = wallet.entityKind === EntityKind.VAULT ? RealmSchema.Vault : RealmSchema.Wallet;
+    const storedWallet: any = yield call(dbManager.getObjectById, schema, wallet.id);
+    if (!storedWallet) { status = 'staleTarget'; return; }
+    const storedJSON = getJSONFromRealmObject(storedWallet) as unknown as Wallet | Vault;
+    const existing = [...(storedJSON.specs.confirmedUTXOs || []), ...(storedJSON.specs.unconfirmedUTXOs || [])]
+      .find((coin: any) => coin.txId === txId && coin.vout === vout);
+    if (!existing) { status = 'staleTarget'; return; }
+    if (existing.isManualOverride && existing.spendability === spendability) {
+      status = 'alreadySet'; return;
+    }
+    const operation = beginBackupLocalOperation(originAppId, originBackupWriteIntent, requestSession);
     const committedOperation: BackupLocalCommit = yield call(
-      persistSpendabilityForOrigin, originAppId, schema, wallet.id, specs, requestSession, operation
+      persistSpendabilityForOrigin, originAppId, schema, wallet.id, txId, vout, spendability,
+      networkType, requestSession, operation
     );
-    if (!committedOperation.committed) return;
+    if (!committedOperation.committed) {
+      if ((committedOperation as any).failureStatus === 'staleTarget' ||
+        requestSession !== currentBackupAccountSession() ||
+        store.getState().storage.appId !== originAppId ||
+        store.getState().settings.bitcoinNetworkType !== networkType)
+        status = 'staleTarget';
+      return;
+    }
+    status = 'committed';
+    // The Realm commit is the authority for this UI result. Report it before
+    // any remote backup work so an offline or held upload cannot make the
+    // locally persisted choice appear to be pending or failed.
+    resultReported = true;
+    yield put(originUiAction(setManualCoinChoiceResult({ requestId, appId: originAppId,
+      accountSession: requestSession, networkType, entityId: wallet.id, txId, vout,
+      spendability, status }), originAppId));
     const committedWallet = dbManager.getObjectById(schema, wallet.id);
     if (!committedWallet) return;
     const freshWallet = getJSONFromRealmObject(committedWallet) as unknown as Wallet | Vault;
@@ -473,6 +503,14 @@ export function* markUTXOSpendabilityWorker({
     }
   } catch (e) {
     console.log('markUTXOSpendabilityWorker error:', e);
+  } finally {
+    if (shouldReport && originAppId && !resultReported) {
+      yield put(originUiAction(setManualCoinChoiceResult({ requestId, appId: originAppId,
+        accountSession: requestSession, networkType, entityId: wallet.id, txId, vout,
+        spendability, status }), originAppId));
+      if (status === 'localFailure')
+        yield put(originUiAction(setSyncingUTXOError(new Error('Failed to save coin selection locally')), originAppId));
+    }
   }
 }
 

@@ -34,6 +34,8 @@ import BIP85 from 'src/services/wallets/operations/BIP85';
 import DeviceInfo from 'react-native-device-info';
 import { KeeperApp } from 'src/models/interfaces/KeeperApp';
 import { RealmSchema } from 'src/storage/realm/enum';
+import { RealmDatabase } from 'src/storage/realm/realm';
+import { isStagedSetup, readPersistedLegacySetup, readPersistedSetupIntent, sameSetupIntent } from 'src/storage/setupIntent';
 import Relay from 'src/services/backend/Relay';
 import {
   HealthCheckDetails,
@@ -118,10 +120,16 @@ import {
 import { uaiActioned, uaiChecks } from '../sagaActions/uai';
 import { setAppCreated, setAppId, setDefaultWalletCreated } from '../reducers/storage';
 import { applyUpgradeSequence, KEY_MANAGEMENT_VERSION } from './upgrade';
-import { RootState, store } from '../store';
+import { persistor, RootState, store } from '../store';
 import { addNewWalletsWorker, addSigningDeviceWorker, NewWalletInfo } from './wallets';
 import { addToUaiStackWorker, uaiActionedWorker } from './uai';
-import { addAccount, saveDefaultWalletState, setRecoveryKeyStatus } from '../reducers/account';
+import {
+  addAccount,
+  saveDefaultWalletState,
+  setRecoveryKeyStatus,
+  setTempDetails,
+  type TempDetails,
+} from '../reducers/account';
 import { loadConciergeTickets, loadConciergeUser } from '../reducers/concierge';
 
 function currentBackupAppId(): string | undefined {
@@ -372,8 +380,22 @@ function* getAppImageWorker({ payload }: ReturnType<typeof getAppImage>) {
   let provenance: RecoveryProvenance;
   let protectedState: ProtectedBackupState;
   let recoverySession: number;
+  let stagedRecovery: TempDetails;
+  let legacyRecovery: TempDetails;
   const assertRequestIdentity = () => {
     if (request !== latestRecoveryReadRequest) throw new Error('Recovery request changed');
+    if (legacyRecovery &&
+        (store.getState().account.tempDetails !== legacyRecovery ||
+          RealmDatabase.file !== legacyRecovery.realmId || !readPersistedLegacySetup(legacyRecovery) ||
+          store.getState().account.allAccounts.some((account) => account.appId === keeperAppId)))
+      throw new Error('Recovery setup changed');
+    if (stagedRecovery) {
+      const pending = store.getState().account.tempDetails;
+      if (!sameSetupIntent(pending, stagedRecovery) || RealmDatabase.file !== stagedRecovery.realmId ||
+          pending?.recoveryMode !== stagedRecovery.recoveryMode ||
+          pending?.recoveryAppId !== stagedRecovery.recoveryAppId)
+        throw new Error('Recovery setup changed');
+    }
   };
   const requestIsCurrent = () => request === latestRecoveryReadRequest &&
     (recoverySession ?? requestSession) === currentBackupAccountSession();
@@ -471,6 +493,35 @@ function* getAppImageWorker({ payload }: ReturnType<typeof getAppImage>) {
       icon: 'assets/ic_diamond_hands.svg',
       receipt: '',
     };
+    const pending: TempDetails = yield select((state: RootState) => state.account?.tempDetails);
+    if (pending?.setupId) {
+      const recoveryMode = isForgot ? 'forgot' : 'restore';
+      if (!isStagedSetup(pending) || RealmDatabase.file !== pending.realmId ||
+          (pending.startsForgotRecovery && !isForgot) ||
+          !readPersistedSetupIntent(pending, pending.recoveryMode, pending.recoveryAppId) ||
+          (pending.recoveryMode && (pending.recoveryMode !== recoveryMode || pending.recoveryAppId !== appID)))
+        throw new Error('Recovery setup changed');
+      const accounts = yield select((state: RootState) => state.account.allAccounts);
+      const owner = yield call(dbManager.getObjectByIndex, RealmSchema.KeeperApp);
+      assertRequestSession();
+      if ((!isForgot && accounts.some((account) => account.appId === appID)) ||
+          (owner && (!pending.recoveryMode || owner.id !== appID)) ||
+          !sameSetupIntent(store.getState().account.tempDetails, pending))
+        throw new Error('Recovery setup does not match the intended account');
+      stagedRecovery = { ...pending, recoveryMode, recoveryAppId: appID };
+      yield put(setTempDetails(stagedRecovery));
+      yield call([persistor, persistor.flush]);
+      assertRequestSession();
+      if (!readPersistedSetupIntent(pending, recoveryMode, appID))
+        throw new Error('Could not verify recovery setup');
+    }
+    if (pending && !pending.setupId && store.getState().login?.pendingSetupResume === 'restore') {
+      const owner = yield call(dbManager.getObjectByIndex, RealmSchema.KeeperApp);
+      assertRequestSession();
+      if (isForgot || owner?.id !== appID) throw new Error('Recovery does not match the pending account');
+      legacyRecovery = pending;
+      assertRequestIdentity();
+    }
     recoverySession = yield call(
       recoverApp,
       primaryMnemonic,
@@ -568,6 +619,7 @@ function* getAppImageWorker({ payload }: ReturnType<typeof getAppImage>) {
     if (request !== latestRecoveryReadRequest ||
       recoverySession !== currentBackupAccountSession() || currentBackupAppId() !== appID)
       throw new Error('Backup account changed');
+    if (legacyRecovery) assertRequestIdentity();
     yield* putCurrent(addAccount(appID));
     yield* putCurrent(autoSyncWallets(true, true, false, appID));
     yield* putCurrent(

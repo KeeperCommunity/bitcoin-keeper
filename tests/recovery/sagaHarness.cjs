@@ -195,6 +195,14 @@ function fixture(options = {}) {
         Object.assign(row, patch);
         return true;
       },
+      updateObjectByIdWith: (schema, id, transform) => {
+        const row = schema === 'KeeperApp' ? scope.dbManager.getObjectByIndex(schema)
+          : collections[schema]?.find((record) => String(record.id) === String(id));
+        if (!row) return false;
+        const patch = transform(row);
+        if (patch) Object.assign(row, patch);
+        return true;
+      },
       updateObjectByQuery: (schema, predicate, patch) => {
         const row = collections[schema]?.find(predicate);
         if (!row) return false;

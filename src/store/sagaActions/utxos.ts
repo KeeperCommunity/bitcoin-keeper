@@ -1,6 +1,7 @@
 import { UTXO, UTXOSpendability } from 'src/services/wallets/interfaces';
 import { Vault } from 'src/services/wallets/interfaces/vault';
 import { Wallet } from 'src/services/wallets/interfaces/wallet';
+import { NetworkType } from 'src/services/wallets/enums';
 
 // types and action creators: dispatched by components and sagas
 export const ADD_LABELS = 'ADD_LABELS';
@@ -55,6 +56,8 @@ export const markUTXOSpendability = (payload: {
   txId: string;
   vout: number;
   spendability: UTXOSpendability;
+  networkType?: NetworkType;
+  requestId?: string;
 }, originAppId?: string) => ({
   type: MARK_UTXO_SPENDABILITY,
   payload,

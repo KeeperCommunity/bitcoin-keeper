@@ -32,6 +32,7 @@ import LabelsEditor, { getLabelChanges } from './components/LabelsEditor';
 import WalletHeader from 'src/components/WalletHeader';
 import { useUTXOSpendability } from 'src/hooks/useUTXOSpendability';
 import Colors from 'src/theme/Colors';
+import { currentBackupAccountSession } from 'src/services/backup/transport';
 
 function UTXOLabeling() {
   const { showToast } = useToastMessage();
@@ -48,7 +49,7 @@ function UTXOLabeling() {
   const { satsEnabled, bitcoinNetworkType } = useAppSelector((state) => state.settings);
   const [txNoteModalVisible, setTxNoteModalVisible] = useState(false);
   const [updatingTxNote, setUpdatingTxNote] = useState(false);
-  const noteRef = useRef();
+  const noteRef = useRef<string | undefined>(undefined);
   const { colorMode } = useColorMode();
   const { translations } = useContext(LocalizationContext);
   const { transactions: txTranslations, wallet: walletTranslations, common } = translations;
@@ -56,16 +57,24 @@ function UTXOLabeling() {
   const dispatch = useDispatch();
   const activeAppId = useAppSelector((state) => state.storage.appId);
   const originAppId = useRef(activeAppId).current;
+  const manualCoinChoiceResult = useAppSelector((state) => state.utxos.manualCoinChoiceResult);
+  const pendingChoice = useRef<{
+    requestId: string; accountSession: number; networkType: NetworkType; spendability: string;
+  } | null>(null);
+  const [choicePending, setChoicePending] = useState(false);
   // Live reactive wallet from Realm so spendability updates immediately after saga writes
   const liveWalletResult = useWallets({ walletIds: [wallet.id] }).wallets[0];
   const liveVaultResult = useVault({ vaultId: wallet.id }).activeVault;
   const liveWallet =
     wallet.entityKind === EntityKind.VAULT ? liveVaultResult : liveWalletResult;
+  const liveUTXO = [...(liveWallet?.specs?.confirmedUTXOs || []),
+    ...(liveWallet?.specs?.unconfirmedUTXOs || [])]
+    .find((coin) => coin.txId === utxo.txId && coin.vout === utxo.vout);
   const { getSpendability } = useUTXOSpendability(liveWallet ?? null);
   const currentSpendability = getSpendability(utxo.txId, utxo.vout);
   const isDoNotSpend = currentSpendability === 'doNotSpend';
-  const isManualOverride = !!(utxo as any).isManualOverride;
-  const dustReason: 'initial' | 'descendant' | 'adjacent' | undefined = (utxo as any).dustReason;
+  const isManualOverride = !!liveUTXO?.isManualOverride;
+  const dustReason: 'initial' | 'descendant' | 'adjacent' | undefined = liveUTXO?.dustReason;
 
   const dustReasonLabel = isManualOverride
     ? 'Marked manually'
@@ -74,6 +83,42 @@ function UTXOLabeling() {
     : dustReason === 'descendant'
     ? 'Linked to potential dust spend'
     : 'Potential dust payment';
+
+  const updateSpendability = (spendability: 'spendable' | 'doNotSpend') => {
+    const accountSession = currentBackupAccountSession();
+    const requestId = `${originAppId}:${wallet.id}:${utxo.txId}:${utxo.vout}:${accountSession}:${Date.now()}`;
+    pendingChoice.current = { requestId, accountSession, networkType: bitcoinNetworkType, spendability };
+    setChoicePending(true);
+    dispatch(markUTXOSpendability({ wallet, txId: utxo.txId, vout: utxo.vout, spendability,
+      networkType: bitcoinNetworkType, requestId }, originAppId));
+  };
+
+  useEffect(() => {
+    const pending = pendingChoice.current;
+    const result = manualCoinChoiceResult;
+    if (!pending || !result || result.requestId !== pending.requestId ||
+      result.appId !== activeAppId || result.appId !== originAppId ||
+      result.accountSession !== pending.accountSession ||
+      result.accountSession !== currentBackupAccountSession() ||
+      result.networkType !== pending.networkType || result.networkType !== bitcoinNetworkType ||
+      result.entityId !== wallet.id || result.txId !== utxo.txId || result.vout !== utxo.vout ||
+      result.spendability !== pending.spendability) return;
+    pendingChoice.current = null;
+    setChoicePending(false);
+    if (result.status === 'committed' || result.status === 'alreadySet')
+      showToast(result.spendability === 'spendable' ? 'Coin marked spendable' : 'Coin marked Do Not Spend', <TickIcon />);
+    else if (result.status === 'localFailure') showToast('Could not save coin selection');
+    else showToast('Coin selection is no longer current');
+  }, [manualCoinChoiceResult, activeAppId, bitcoinNetworkType]);
+
+  useEffect(() => {
+    const pending = pendingChoice.current;
+    if (pending && (activeAppId !== originAppId || pending.networkType !== bitcoinNetworkType ||
+      pending.accountSession !== currentBackupAccountSession())) {
+      pendingChoice.current = null;
+      setChoicePending(false);
+    }
+  }, [activeAppId, bitcoinNetworkType]);
 
   function InfoCard({
     title,
@@ -251,10 +296,10 @@ function UTXOLabeling() {
                   Keeper marked this coin Do Not Spend to help protect wallet privacy.
                 </Text>
                 <TouchableOpacity
+                  disabled={choicePending}
                   style={[styles.spendabilityCta, { backgroundColor: Colors.CyanGreen }]}
                   onPress={() => {
-                    dispatch(markUTXOSpendability({ wallet, txId: utxo.txId, vout: utxo.vout, spendability: 'spendable' }, originAppId));
-                    showToast('Coin marked spendable', <TickIcon />);
+                    updateSpendability('spendable');
                   }}
                 >
                   <Text color={Colors.headerWhite} style={styles.spendabilityCtaText}>
@@ -264,10 +309,10 @@ function UTXOLabeling() {
               </>
             ) : (
               <TouchableOpacity
+                disabled={choicePending}
                 style={[styles.spendabilityCta, { backgroundColor: Colors.CrimsonRed }]}
                 onPress={() => {
-                  dispatch(markUTXOSpendability({ wallet, txId: utxo.txId, vout: utxo.vout, spendability: 'doNotSpend' }, originAppId));
-                  showToast('Coin marked Do Not Spend', <TickIcon />);
+                  updateSpendability('doNotSpend');
                 }}
               >
                 <Text color={Colors.headerWhite} style={styles.spendabilityCtaText}>

@@ -1,7 +1,7 @@
 import { changesBackedUpRecovery, isBackedUpSchema } from 'src/services/backup/localMutation';
 import { RealmSchema } from './enum';
 import realm from './realm';
-import type { RecoveryCommitObserver } from './realm';
+import type { RealmOpenOptions, RealmOpenResult, RecoveryCommitObserver } from './realm';
 
 let recoveryMutationObserver: () => void = () => undefined;
 const setRecoveryMutationObserver = (observer: () => void) => {
@@ -23,10 +23,11 @@ const notifyRecoveryUpdate = (schema: RealmSchema, object: any, updateProps: any
  */
 const initializeRealm = async (
   key: ArrayBuffer | ArrayBufferView | Int8Array,
-  path: string
-): Promise<{ success: boolean; error?: string }> => {
+  path: string,
+  options?: RealmOpenOptions
+): Promise<RealmOpenResult> => {
   console.log('[Realm]: Database initialising...');
-  return realm.initializeDatabase(key, path);
+  return realm.initializeDatabase(key, path, options);
 };
 
 /**
@@ -129,6 +130,28 @@ const updateObjectById = (schema: RealmSchema, id: string, updateProps: any) => 
       for (const [key, value] of Object.entries(updateProps)) {
         object[key] = value;
       }
+    });
+    return true;
+  } catch (err) {
+    console.error({ err });
+    return false;
+  }
+};
+
+/** Atomically derives an update from the latest managed Realm object. */
+const updateObjectByIdWith = (
+  schema: RealmSchema,
+  id: string,
+  transform: (object: any) => any
+) => {
+  try {
+    const object = getObjectById(schema, id);
+    if (!object) return false;
+    realm.write(() => {
+      const updateProps = transform(object);
+      if (!updateProps) return;
+      notifyRecoveryUpdate(schema, object, updateProps);
+      for (const [key, value] of Object.entries(updateProps)) object[key] = value;
     });
     return true;
   } catch (err) {
@@ -287,6 +310,7 @@ export default {
   getObjectById,
   getObjectByPrimaryId,
   updateObjectById,
+  updateObjectByIdWith,
   updateObjectByPrimaryId,
   getCollection,
   getObjectByField,

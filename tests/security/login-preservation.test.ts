@@ -1,108 +1,319 @@
-'use strict';
-export {};
-// Actual production generator bodies with disposable effects/storage models.
-const assert=require('node:assert/strict');
-const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
-const proposed=fs.readFileSync(path.join(__dirname,'../../src/store/sagas/login.ts'),'utf8');
-function worker(source,name,watcher){
-  const start=source.indexOf('function* '+name+'('),end=source.indexOf('\nexport const '+watcher,start);
-  assert(start>=0&&end>start);
-  let text=source.slice(start,end).replaceAll('(state: RootState)','(state)');
-  if(name==='changeLoginMethodWorker'){
-    const open=text.indexOf('\n}) {');assert(open>0);
-    text='function* changeLoginMethodWorker({payload}) {'+text.slice(open+'\n}) {'.length);
-  }
-  return text;
-}
-function fixture({source=proposed,storeResult=true,afterWrite,afterRealm,realmAppId='fixture-a'}: any = {}){
-  let epoch=1;
-  const state={storage:{appId:'fixture-a'},account:{allAccounts:[
-    {appId:'fixture-a',accountIdentifier:'fixture-service-a',realmId:'fixture-realm-a',hash:'digest:pin-a'},
-    {appId:'fixture-b',accountIdentifier:'fixture-service-b',realmId:'fixture-realm-b',hash:'digest:pin-b'}]}};
-  const calls=[],puts=[];
-  const effects={call:(fn,...args)=>({kind:'call',fn,args}),select:fn=>({kind:'select',fn}),put:action=>({kind:'put',action})};
-  const action=(type)=>(payload)=>({type,payload});
-  const secure={
-    async fetch(hash){calls.push({kind:'fetch',hash});return hash==='digest:pin-b'?'wrap-b':'wrap-a';},
-    async fetchSpecific(hash,appId){calls.push({kind:'fetchSpecific',hash,appId});if(appId!=='fixture-a'||hash!=='digest:pin-a')throw new Error('CONTROLLED_WRONG_CURRENT_PIN');return 'wrap-a';},
-    async store(hash,wrap,service){calls.push({kind:'store',hash,wrap,service});if(afterWrite)afterWrite(control);
-      // The separately source-executed store body finalizes only its confirmed owner.
-      if(source===proposed&&storeResult===true)state.account.allAccounts=state.account.allAccounts.map(a=>
-        a.accountIdentifier===service?{...a,hash}:a);
-      return storeResult;},
-    async storeBiometricPubKey(){calls.push({kind:'bio'});if(afterWrite)afterWrite(control);return true;},
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import ts from 'typescript';
+
+const source = fs.readFileSync(path.join(__dirname, '../../src/store/sagas/login.ts'), 'utf8');
+const declarations = ts.createSourceFile('login.ts', source, ts.ScriptTarget.ESNext, true);
+const wanted = ['pinRotationSession', 'changeAuthCredWorker', 'changeLoginMethodWorker'];
+const testSource = declarations.statements
+  .filter((node) => {
+    if (ts.isFunctionDeclaration(node)) return wanted.includes(node.name?.text ?? '');
+    return (
+      ts.isVariableStatement(node) &&
+      node.declarationList.declarations.some((entry) => wanted.includes(entry.name.getText()))
+    );
+  })
+  .map((node) => node.getText())
+  .join('\n');
+const workers = ts.transpileModule(testSource, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022 },
+}).outputText;
+
+type Action = { type: string; payload: unknown };
+type Call = {
+  kind: string;
+  oldPin?: string;
+  newPin?: string;
+  appId?: string;
+  revision?: unknown;
+};
+type Owner = { appId: string; accountIdentifier: string; realmId: string };
+
+function fixture({
+  storeResult = true as boolean | string,
+  afterWrite = (_control: Control) => {},
+  afterRealm = (_control: Control) => {},
+  afterCapture = (_control: Control) => {},
+  realmAppId = 'fixture-a',
+} = {}) {
+  let epoch = 1;
+  const state = {
+    storage: { appId: 'fixture-a' },
+    account: {
+      allAccounts: [
+        { appId: 'fixture-a', accountIdentifier: 'fixture-service-a', realmId: 'fixture-realm-a' },
+        { appId: 'fixture-b', accountIdentifier: 'fixture-service-b', realmId: 'fixture-realm-b' },
+      ],
+    },
   };
-  const context=vm.createContext({...effects,SecureStore:secure,store:{getState:()=>state},
-    currentBackupAccountSession:()=>epoch,hash512:pin=>'digest:'+pin,
-    decrypt:(_hash,wrap)=>wrap==='wrap-b'?'b'.repeat(64):'a'.repeat(64),
-    encrypt:(hash,key)=>({hash,key}),
-    updatePasscodeHash:action('updateHash'),setPinHash:action('currentPinHash'),credsChanged:action('credsChanged'),pinChangedFailed:action('pinFailed'),
-    dbManager:{getObjectByIndex:()=>{if(afterRealm)afterRealm(control);return {id:realmAppId};}},RealmSchema:{KeeperApp:'fixture-schema'},
-    LoginMethod:{PIN:'pin',BIOMETRIC:'bio'},setLoginMethod:action('loginMethod'),setBiometricEnabledAppId:action('biometricApp'),console:{log(){}}});
-  async function execute(name,watcher,payload){
-    const fn=vm.runInContext('('+worker(source,name,watcher)+')',context),g=fn({payload});
-    let step=g.next();
-    while(!step.done){
-      const e=step.value;
-      try{
-        let result;
-        if(e.kind==='call')result=await e.fn(...e.args);
-        else if(e.kind==='select')result=e.fn(state);
-        else if(e.kind==='put'){puts.push(e.action);result=undefined;}
-        else throw new Error('Unexpected modeled effect');
-        step=g.next(result);
-      }catch(err){step=g.throw(err);}
+  const calls: Call[] = [];
+  const puts: Action[] = [];
+  const revision = Symbol('native record snapshot');
+  const effects = {
+    call: (fn: (...args: unknown[]) => unknown, ...args: unknown[]) => ({ kind: 'call', fn, args }),
+    put: (action: Action) => ({ kind: 'put', action }),
+  };
+  const action = (type: string) => (payload: unknown) => ({ type, payload });
+  const secure = {
+    async rotateCredential(
+      oldPin: string,
+      newPin: string,
+      appId: string,
+      isCurrent: () => boolean,
+      capturedRevision: unknown
+    ) {
+      calls.push({ kind: 'rotate', oldPin, newPin, appId, revision: capturedRevision });
+      assert.equal(isCurrent(), true);
+      if (oldPin !== 'pin-a') return false;
+      await afterWrite(control);
+      return storeResult;
+    },
+    captureCredentialMutation(appId: string) {
+      calls.push({ kind: 'capture', appId });
+      afterCapture(control);
+      return revision;
+    },
+    storeBiometricPubKey(
+      _pubKey: string,
+      appId: string,
+      isCurrent: () => boolean,
+      capturedRevision: unknown
+    ) {
+      assert.equal(isCurrent(), true);
+      calls.push({ kind: 'bio', appId, revision: capturedRevision });
+      afterWrite(control);
+      return true;
+    },
+  };
+  const context = vm.createContext({
+    ...effects,
+    SecureStore: secure,
+    store: { getState: () => state },
+    currentBackupAccountSession: () => epoch,
+    credsChanged: action('credsChanged'),
+    pinChangedFailed: action('pinFailed'),
+    dbManager: {
+      getObjectByIndex: () => {
+        calls.push({ kind: 'realm' });
+        afterRealm(control);
+        return { id: realmAppId };
+      },
+    },
+    RealmSchema: { KeeperApp: 'fixture-schema' },
+    LoginMethod: { PIN: 'pin', BIOMETRIC: 'bio' },
+    setLoginMethod: action('loginMethod'),
+    setBiometricEnabledAppId: action('biometricApp'),
+    console: { log() {} },
+  });
+  const executeWorker = vm.runInContext(
+    `${workers}\n({changeAuthCredWorker, changeLoginMethodWorker})`,
+    context
+  );
+  async function execute(name: string, payload: object) {
+    const generator = executeWorker[name]({ payload });
+    let step = generator.next();
+    while (!step.done) {
+      const effect = step.value;
+      try {
+        if (effect.kind === 'call') {
+          step = generator.next(await effect.fn(...effect.args));
+        } else if (effect.kind === 'put') {
+          puts.push(effect.action);
+          step = generator.next();
+        } else {
+          throw new Error('Unexpected modeled effect');
+        }
+      } catch (error) {
+        step = generator.throw(error);
+      }
     }
   }
-  const control={state,calls,puts,switchSession(){epoch++;},
-    pin:(oldPasscode='pin-a',newPasscode='new-pin')=>execute('changeAuthCredWorker','changeAuthCredWatcher',{oldPasscode,newPasscode}),
-    bio:()=>execute('changeLoginMethodWorker','changeLoginMethodWatcher',{method:'bio',pubKey:'fixture-public-key'})};
+  const control = {
+    state,
+    calls,
+    puts,
+    revision,
+    switchSession() {
+      epoch += 1;
+    },
+    pin: (oldPasscode = 'pin-a', newPasscode = 'new-pin') =>
+      execute('changeAuthCredWorker', { oldPasscode, newPasscode }),
+    bio: () => execute('changeLoginMethodWorker', { method: 'bio', pubKey: 'fixture-public-key' }),
+  };
   return control;
 }
-test('patched PIN caller rejects another account PIN before any write',async()=>{
-  const f=fixture();await f.pin('pin-b');
-  assert.equal(f.calls.some(c=>c.kind==='store'),false);
-  assert.equal(f.calls[0].kind,'fetchSpecific');assert.equal(f.calls[0].appId,'fixture-a');
-  assert.equal(f.puts.some(a=>a.type==='updateHash'),false);
-});
-test('patched PIN caller performs one write and preserves exact current64ASCII key',async()=>{
-  const f=fixture();await f.pin();const writes=f.calls.filter(c=>c.kind==='store');
-  assert.equal(writes.length,1);assert.equal(writes[0].wrap.key,'a'.repeat(64));
-  assert.equal(f.state.account.allAccounts[0].hash,'digest:new-pin');
-  assert.equal(f.puts.filter(a=>a.type==='updateHash').length,0);
-  assert(f.puts.some(a=>a.type==='credsChanged'&&a.payload==='changed'));
-  assert(f.puts.some(a=>a.type==='currentPinHash'&&a.payload==='digest:new-pin'));
-});
-test('truthy duplicate PIN result is failure without metadata publication or second write',async()=>{
-  const f=fixture({storeResult:'Passcode already exists'});await f.pin();
-  assert.equal(f.calls.filter(c=>c.kind==='store').length,1);
-  assert.equal(f.puts.some(a=>a.type==='updateHash'),false);
-  assert(f.puts.some(a=>a.type==='credsChanged'&&a.payload==='not-changed'));
-});
-test('false write result cannot publish PIN success',async()=>{
-  const f=fixture({storeResult:false});await f.pin();
-  assert.equal(f.puts.some(a=>a.type==='updateHash'),false);
-});
-test('session change after issued PIN write suppresses stale completion',async()=>{
-  const f=fixture({afterWrite(c){c.switchSession();}});await f.pin();
-  assert.equal(f.puts.length,0);
-});
-test('session change after biometric write cannot enable new account login method',async()=>{
-  const f=fixture({afterWrite(c){c.switchSession();}});await f.bio();
-  assert.equal(f.puts.length,0);
-});
-test('account switch during initial Realm read cannot bind biometric request to another account',async()=>{
-  const f=fixture({afterRealm(c){c.switchSession();c.state.storage.appId='fixture-b';}});await f.bio();
-  assert.equal(f.calls.some(c=>c.kind==='bio'),false);assert.equal(f.puts.length,0);
-});
-test('wrong Realm identity cannot enable biometric login for selected account',async()=>{
-  const f=fixture({realmAppId:'fixture-b'});await f.bio();
-  assert.equal(f.calls.some(c=>c.kind==='bio'),false);assert.equal(f.puts.length,0);
-});
-test('same-app Realm identity change after biometric write suppresses completion',async()=>{
-  const f=fixture({afterWrite(c){c.state.account.allAccounts=c.state.account.allAccounts.map(a=>a.appId==='fixture-a'?{...a,realmId:'fixture-replaced-realm'}:a);}});await f.bio();
-  assert.equal(f.puts.length,0);
+
+type Control = {
+  state: { storage: { appId: string }; account: { allAccounts: Owner[] } };
+  switchSession: () => void;
+};
+
+test('PIN caller binds old-PIN authentication to the selected owner', async () => {
+  const f = fixture();
+  await f.pin('pin-b');
+  assert.deepEqual(f.calls, [
+    { kind: 'capture', appId: 'fixture-a' },
+    { kind: 'realm' },
+    {
+      kind: 'rotate',
+      oldPin: 'pin-b',
+      newPin: 'new-pin',
+      appId: 'fixture-a',
+      revision: f.revision,
+    },
+  ]);
+  assert.deepEqual(f.puts, [
+    { type: 'pinFailed', payload: true },
+    { type: 'credsChanged', payload: 'not-changed' },
+  ]);
 });
 
-// Keep fixture names local to this TypeScript module. Jest provides global test.
-export {};
+test('successful rotation uses one native mutation and publishes only terminal status', async () => {
+  const f = fixture();
+  const previous = JSON.stringify(f.state);
+  await f.pin();
+  assert.deepEqual(f.calls, [
+    { kind: 'capture', appId: 'fixture-a' },
+    { kind: 'realm' },
+    {
+      kind: 'rotate',
+      oldPin: 'pin-a',
+      newPin: 'new-pin',
+      appId: 'fixture-a',
+      revision: f.revision,
+    },
+  ]);
+  assert.equal(JSON.stringify(f.state), previous);
+  assert.deepEqual(f.puts, [{ type: 'credsChanged', payload: 'changed' }]);
+});
+
+test.each(['Passcode already exists', false])(
+  'native rotation result %s is failure without metadata publication or retry',
+  async (storeResult) => {
+    const f = fixture({ storeResult });
+    await f.pin();
+    assert.equal(f.calls.filter((c) => c.kind === 'rotate').length, 1);
+    assert.deepEqual(f.puts, [
+      { type: 'pinFailed', payload: true },
+      { type: 'credsChanged', payload: 'not-changed' },
+    ]);
+  }
+);
+
+test('two concurrent PIN actions cannot duplicate mutation or terminal side effects', async () => {
+  let release!: () => void;
+  let started!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const f = fixture({
+    afterWrite: () => {
+      started();
+      return pending;
+    },
+  });
+  const first = f.pin();
+  await ready;
+  await f.pin();
+  assert.equal(f.calls.filter((c) => c.kind === 'rotate').length, 1);
+  assert.equal(f.puts.length, 0);
+  release();
+  await first;
+  assert.deepEqual(f.puts, [{ type: 'credsChanged', payload: 'changed' }]);
+});
+
+test('PIN rotation cannot write when the opened Realm belongs to another account', async () => {
+  const f = fixture({ realmAppId: 'fixture-b' });
+  await f.pin();
+  assert.equal(
+    f.calls.some((c) => c.kind === 'rotate'),
+    false
+  );
+  assert.deepEqual(f.puts, [
+    { type: 'pinFailed', payload: true },
+    { type: 'credsChanged', payload: 'not-changed' },
+  ]);
+});
+
+test('A to B to A after an issued PIN write suppresses stale completion', async () => {
+  const f = fixture({
+    afterWrite(c) {
+      c.state.storage.appId = 'fixture-b';
+      c.switchSession();
+      c.state.storage.appId = 'fixture-a';
+      c.switchSession();
+    },
+  });
+  await f.pin();
+  assert.equal(f.puts.length, 0);
+});
+
+test('biometric enrollment passes the native revision captured before checking Realm', async () => {
+  const f = fixture();
+  await f.bio();
+  assert.deepEqual(f.calls, [
+    { kind: 'capture', appId: 'fixture-a' },
+    { kind: 'realm' },
+    { kind: 'bio', appId: 'fixture-a', revision: f.revision },
+  ]);
+  assert.deepEqual(f.puts, [
+    { type: 'loginMethod', payload: 'bio' },
+    { type: 'biometricApp', payload: 'fixture-a' },
+  ]);
+});
+
+test('session change after biometric write cannot enable login for the new account', async () => {
+  const f = fixture({
+    afterWrite(c) {
+      c.state.storage.appId = 'fixture-b';
+      c.switchSession();
+    },
+  });
+  await f.bio();
+  assert.equal(f.puts.length, 0);
+});
+
+test.each(['afterCapture', 'afterRealm'])(
+  'account switch %s cannot bind biometric request to another account',
+  async (stage) => {
+    const f = fixture({
+      [stage]: (c: Control) => {
+        c.state.storage.appId = 'fixture-b';
+        c.switchSession();
+      },
+    });
+    await f.bio();
+    assert.equal(
+      f.calls.some((c) => c.kind === 'bio'),
+      false
+    );
+    assert.equal(f.puts.length, 0);
+  }
+);
+
+test('wrong Realm identity cannot enable biometric login for selected account', async () => {
+  const f = fixture({ realmAppId: 'fixture-b' });
+  await f.bio();
+  assert.equal(
+    f.calls.some((c) => c.kind === 'bio'),
+    false
+  );
+  assert.equal(f.puts.length, 0);
+});
+
+test('same-app Realm identity change after biometric write suppresses completion', async () => {
+  const f = fixture({
+    afterWrite(c) {
+      c.state.account.allAccounts = c.state.account.allAccounts.map((a) =>
+        a.appId === 'fixture-a' ? { ...a, realmId: 'fixture-replaced-realm' } : a
+      );
+    },
+  });
+  await f.bio();
+  assert.equal(f.puts.length, 0);
+});

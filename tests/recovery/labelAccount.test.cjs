@@ -142,6 +142,7 @@ function fixture({ consent = true, switchDuringCheck = false, switchDuringWallet
     updateVaultImageWorker: function* () { throw Error('unexpected backup'); },
     setSyncingUTXOs: (value) => ({ type: 'sync', value }),
     setSyncingUTXOError: (value) => ({ type: 'error', value }),
+    setManualCoinChoiceResult: (payload) => ({ type: 'utxos/setManualCoinChoiceResult', payload }),
     resetState: () => ({ type: 'reset' }),
   };
   vm.runInNewContext(code, scope);
