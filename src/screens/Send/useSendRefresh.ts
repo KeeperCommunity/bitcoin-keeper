@@ -1,0 +1,218 @@
+import { useContext, useEffect, useRef, useState } from 'react';
+import { useIsFocused, useNavigation } from '@react-navigation/native';
+import { LocalizationContext } from 'src/context/Localization/LocContext';
+import useToastMessage from 'src/hooks/useToastMessage';
+import { currentBackupAccountSession } from 'src/services/backup/transport';
+import { EntityKind, TxPriority } from 'src/services/wallets/enums';
+import type { UTXO } from 'src/services/wallets/interfaces';
+import type { Vault } from 'src/services/wallets/interfaces/vault';
+import type { Wallet } from 'src/services/wallets/interfaces/wallet';
+import dbManager from 'src/storage/realm/dbManager';
+import { RealmSchema } from 'src/storage/realm/enum';
+import { useAppSelector } from 'src/store/hooks';
+import { clearRefreshRequest, startRefreshRequest } from 'src/store/reducers/wallets';
+import type { SendPhaseOneAction } from 'src/store/sagaActions/send_and_receive';
+import { refreshWallets } from 'src/store/sagaActions/wallets';
+import { hasSendCheck } from 'src/store/sagas/walletRefreshCoordinator';
+import { store } from 'src/store/store';
+import { reviewInputs, sendError, validInputs } from './sendReview';
+
+let sequence = 0;
+
+export function useSendRefresh(
+  sender: Wallet | Vault,
+  selected?: UTXO[],
+  priority?: TxPriority,
+  donation = false,
+  mode: 'entry' | 'new' | 'cached' | 'broadcast' = 'new'
+) {
+  const { showToast } = useToastMessage();
+  const {
+    translations: { error },
+  } = useContext(LocalizationContext);
+  const navigation = useNavigation();
+  const focused = useIsFocused();
+  const appId = useAppSelector((s) => s.storage.appId);
+  const network = useAppSelector((s) => s.settings.bitcoinNetworkType);
+  const session = currentBackupAccountSession();
+  const origin = useRef({ appId, network, session }).current;
+  const active = useRef<string>(null);
+  const consumed = useRef<string>(null);
+  const signedDraft = useRef(null);
+  const [attempt, setAttempt] = useState<string>(null);
+  const status = useAppSelector((s) => s.wallet.refreshRequests[attempt]);
+  const syncing = useAppSelector((s) => s.wallet.walletSyncing[sender?.id]);
+  const pending = status === 'pending';
+  const draft = useAppSelector((s) => priority && s.sendAndReceive);
+  const originalPhase = useRef(draft?.sendPhaseOne);
+  const scope = useRef(null);
+  const identity = JSON.stringify([sender?.id, sender?.entityKind, sender?.networkType, mode]);
+  scope.current = identity;
+  const sameOwner = () => {
+    const state = store.getState();
+    try {
+      return (
+        scope.current === identity &&
+        !!sender?.id &&
+        !!origin.appId &&
+        origin.appId === state.storage.appId &&
+        origin.session === currentBackupAccountSession() &&
+        origin.network === state.settings.bitcoinNetworkType &&
+        origin.network === sender.networkType &&
+        (dbManager.getObjectByIndex(RealmSchema.KeeperApp) as any)?.id === origin.appId
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const inScope = () => sameOwner() && navigation.isFocused();
+  function start() {
+    if (!inScope()) return;
+    if (active.current) {
+      if (store.getState().wallet.refreshRequests[active.current] === 'pending') return;
+      store.dispatch(clearRefreshRequest(active.current));
+    }
+    const id = `send-${++sequence}`;
+    active.current = id;
+    signedDraft.current = mode === 'broadcast' ? draft.sendPhaseTwo : null;
+    store.dispatch(startRefreshRequest(id));
+    setAttempt(id);
+    store.dispatch(refreshWallets([sender], { hardRefresh: true, sendAttempt: id }, id));
+  }
+
+  useEffect(() => {
+    setAttempt(null);
+    if (focused && mode === 'new') start();
+    return () => {
+      if (active.current) store.dispatch(clearRefreshRequest(active.current));
+      active.current = null;
+    };
+  }, [focused, sender?.id, sender?.entityKind, sender?.networkType, appId, network, session, mode]);
+
+  const ownsAttempt = () => {
+    if (!inScope() || active.current !== attempt) return false;
+    const state = store.getState();
+    if (
+      priority &&
+      (originalPhase.current !== draft.sendPhaseOne ||
+        draft.sendPhaseOne !== state.sendAndReceive.sendPhaseOne ||
+        draft.customPrioritySendPhaseOne !== state.sendAndReceive.customPrioritySendPhaseOne ||
+        (mode !== 'new' && draft.sendPhaseTwo !== state.sendAndReceive.sendPhaseTwo))
+    )
+      return false;
+    return true;
+  };
+
+  const current = () => {
+    if (!ownsAttempt()) return false;
+    const state = store.getState();
+    if (mode === 'broadcast' && signedDraft.current !== draft.sendPhaseTwo) return false;
+    if (mode === 'cached') return true; // Resume and sign offline. Broadcast checks separately.
+    return (
+      !!attempt &&
+      state.wallet.refreshRequests[attempt] === 'success' &&
+      !state.wallet.walletSyncing[sender.id] &&
+      hasSendCheck(appId, sender, attempt, session)
+    );
+  };
+
+  useEffect(() => {
+    if (status !== 'success') return undefined;
+    const timer = setTimeout(() => {
+      if (active.current === attempt) store.dispatch(clearRefreshRequest(attempt));
+    }, 60000);
+    return () => clearTimeout(timer);
+  }, [attempt, status]);
+
+  const ready = focused && !syncing && status === 'success' && current();
+  function check(max = false, notify = true) {
+    if (!current()) {
+      if (notify && inScope() && active.current === attempt) {
+        if (!pending) start();
+        showToast(max ? error.sendMaxSyncPending : error.sendSyncPending);
+      }
+      return false;
+    }
+    if (mode === 'cached') return true;
+    try {
+      const schema =
+        sender.entityKind === EntityKind.VAULT ? RealmSchema.Vault : RealmSchema.Wallet;
+      const wallet = dbManager.getObjectById(schema, sender.id) as unknown as Wallet | Vault;
+      const inputs = priority && reviewInputs(draft, priority);
+      if (
+        wallet?.id === sender.id &&
+        wallet.entityKind === sender.entityKind &&
+        wallet.networkType === network &&
+        (!priority || inputs?.length) &&
+        validInputs(wallet.specs, sender.specs, selected, inputs, donation, mode === 'broadcast')
+      )
+        return true;
+    } catch {
+      // A closed Realm or invalidated object cannot establish spendability.
+    }
+    if (notify) showToast(error.sendInputsChanged);
+    return false;
+  }
+
+  useEffect(() => {
+    if (!focused || !attempt || !ownsAttempt()) return;
+    if (status === 'failure') showToast(error.sendSyncRetry);
+    if (status === 'success' && mode === 'broadcast' && check())
+      showToast(error.sendBroadcastReady);
+  }, [attempt, status]);
+
+  // Only the initiating screen may advance. The global phase-one result also
+  // changes for donations, swaps and other mounted send screens.
+  const preparing = useRef<string>(null);
+  const submitting = () => !!attempt && preparing.current === attempt;
+  function prepare(action: SendPhaseOneAction, advance: () => void) {
+    const { wallet } = action.payload;
+    if (wallet !== sender || submitting() || !check()) return;
+    preparing.current = attempt;
+    let finished = false;
+    store.dispatch({
+      ...action,
+      isCurrent: () => !finished && submitting() && check(false, false),
+      onPrepared: (success: boolean, message?: string) => {
+        if (finished || !submitting() || !check()) return;
+        finished = true;
+        if (success) advance();
+        else {
+          preparing.current = null;
+          showToast(
+            !message
+              ? error.averageFeeError
+              : message === 'Insufficient balance'
+              ? error.insufficientBalance
+              : sendError(message, error.sendSyncFailed)
+          );
+        }
+      },
+    });
+  }
+
+  function claimBroadcast() {
+    if (mode !== 'broadcast' || !check()) return false;
+    if (consumed.current === attempt) {
+      start();
+      showToast(error.sendSyncPending);
+      return false;
+    }
+    consumed.current = attempt;
+    return true;
+  }
+
+  return {
+    prepare,
+    submitting,
+    sameOwner,
+    ready,
+    pending,
+    check,
+    ownsAttempt,
+    attempt,
+    retry: start,
+    claimBroadcast,
+  };
+}

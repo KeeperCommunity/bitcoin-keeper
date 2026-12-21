@@ -2131,7 +2131,8 @@ export default class WalletOperations {
     miniscriptTxElements?: {
       selectedPhase: number;
       selectedPaths: number[];
-    }
+    },
+    canSubmit?: () => boolean
   ): Promise<
     | {
         serializedPSBTEnvelops: SerializedPSBTEnvelop[];
@@ -2157,6 +2158,7 @@ export default class WalletOperations {
         miniscriptTxElements
       );
 
+    if (canSubmit && !canSubmit()) throw new Error('SEND_REFRESH_REQUIRED');
     if (wallet.entityKind === EntityKind.VAULT) {
       // case: vault(single/multi-sig)
       const { signers: vaultKeys } = wallet as Vault;

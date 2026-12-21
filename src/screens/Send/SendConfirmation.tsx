@@ -69,6 +69,9 @@ import useExchangeRates from 'src/hooks/useExchangeRates';
 import Relay from 'src/services/backend/Relay';
 import { captureBackupWriteIntent, currentBackupAccountSession } from 'src/services/backup/transport';
 
+import { reviewInputs, reviewPriority, sendError, showPrioritySelector } from './sendReview';
+import { useSendRefresh } from './useSendRefresh';
+
 export interface SendConfirmationRouteParams {
   sender: Wallet | Vault;
   internalRecipients: (Wallet | Vault)[];
@@ -154,7 +157,7 @@ function SendConfirmation({ route }) {
 
   const isDarkMode = colorMode === 'dark';
   const [visibleModal, setVisibleModal] = useState(false);
-  const [confirmPassVisible, setConfirmPassVisible] = useState(false);
+  const [approval, setApproval] = useState<() => void>(null);
   const [transPriorityModalVisible, setTransPriorityModalVisible] = useState(false);
   const [highFeeAlertVisible, setHighFeeAlertVisible] = useState(false);
   const [amountChangedAlertVisible, setAmountChangedAlertVisible] = useState(false);
@@ -181,11 +184,8 @@ function SendConfirmation({ route }) {
   const delayedTransactions = useAppSelector((state) => state.storage.delayedTransactions) || {};
   const snapshot: cachedTxSnapshot = cachedTxn.snapshots[cachedTxid];
   const isCachedTransaction = !!snapshot;
-  const cachedTxPrerequisites = idx(snapshot, (_) => _.state.sendPhaseOne.outputs.txPrerequisites);
   const [transactionPriority, setTransactionPriority] = useState(
-    isCachedTransaction
-      ? cachedTxPriority || TxPriority.LOW
-      : initialTransactionPriority || TxPriority.LOW
+    reviewPriority(isCachedTransaction, cachedTxPriority, initialTransactionPriority)
   );
   const [usualFee, setUsualFee] = useState(0);
   const [topText, setTopText] = useState('');
@@ -294,69 +294,81 @@ function SendConfirmation({ route }) {
 
   const [inProgress, setProgress] = useState(false);
 
-  const onProceed = () => {
-    setProgress(true);
-  };
+  const refresh = useSendRefresh(sender, selectedUTXOs, transactionPriority, isDonation,
+    isCachedTransaction ? 'cached' : 'new');
+  const submission = useRef<object>(null);
+  const priorityRef = useRef(transactionPriority);
+  priorityRef.current = transactionPriority;
 
   useEffect(() => {
-    if (isCachedTransaction) {
-      // case: cached transaction; do not reset sendPhase as we already have phase two set via cache
-    } else {
-      // case: new transaction
-
-      if (inProgress) {
-        if (
-          sender.entityKind === EntityKind.VAULT &&
-          (sender as Vault).scheme.multisigScriptType === MultisigScriptType.MINISCRIPT_MULTISIG
-        ) {
-          if (!miniscriptSelectedSatisfier) {
-            showToast(errorText.invalidPhase, <ToastErrorIcon />);
-            return;
-          }
-        }
-
-        const originBackupAccountSession = currentBackupAccountSession();
-        const originBackupWriteIntent = originAppId
-          ? captureBackupWriteIntent(originAppId)
-          : undefined;
-        WalletUtilities.fetchCurrentBlockHeight()
-          .then(({ currentBlockHeight }) => {
-            setTimeout(() => {
-              dispatch(sendPhaseTwoReset());
-              dispatch({
-                ...sendPhaseTwo({
-                  wallet: sender,
-                  currentBlockHeight,
-                  txnPriority: transactionPriority,
-                  miniscriptTxElements: {
-                    selectedPhase: miniscriptSelectedSatisfier?.selectedPhase.id,
-                    selectedPaths: miniscriptSelectedSatisfier?.selectedPaths.map(
-                      (path) => path.id
-                    ),
-                  },
-                  note,
-                }, originAppId),
-                originBackupAccountSession,
-                originBackupWriteIntent,
-              });
-            }, 200);
-          })
-          .catch(() => showToast(errorText.failedToFetchCurrentBlock, <ToastErrorIcon />));
-      }
+    if (!isFocused) {
+      submission.current = null;
+      setApproval(null);
+      setProgress(false);
     }
-  }, [inProgress]);
+  }, [isFocused]);
+
+  const onProceed = async () => {
+    if (submission.current || priorityRef.current !== transactionPriority || !refresh.check()) return;
+    if (isCachedTransaction) {
+      setProgress(true);
+      return;
+    }
+    if (sender.entityKind === EntityKind.VAULT &&
+        (sender as Vault).scheme.multisigScriptType === MultisigScriptType.MINISCRIPT_MULTISIG &&
+        !miniscriptSelectedSatisfier) {
+      showToast(errorText.invalidPhase, <ToastErrorIcon />);
+      return;
+    }
+
+    const token = {};
+    submission.current = token;
+    const isCurrent = () => submission.current === token && refresh.ownsAttempt();
+    const canSubmit = () => isCurrent() && priorityRef.current === transactionPriority &&
+      refresh.check(false, false);
+    const originBackupAccountSession = currentBackupAccountSession();
+    const originBackupWriteIntent = originAppId ? captureBackupWriteIntent(originAppId) : undefined;
+    dispatch(sendPhaseTwoReset());
+    setProgress(true);
+    try {
+      const { currentBlockHeight } = await WalletUtilities.fetchCurrentBlockHeight();
+      if (!isCurrent()) return;
+      if (!canSubmit()) {
+        submission.current = null;
+        setProgress(false);
+        refresh.check();
+        return;
+      }
+      dispatch({
+        ...sendPhaseTwo({
+          wallet: sender,
+          currentBlockHeight,
+          txnPriority: transactionPriority,
+          miniscriptTxElements: {
+            selectedPhase: miniscriptSelectedSatisfier?.selectedPhase.id,
+            selectedPaths: miniscriptSelectedSatisfier?.selectedPaths.map((path) => path.id),
+          },
+          note,
+        }, originAppId),
+        isCurrent,
+        canSubmit,
+        originBackupAccountSession,
+        originBackupWriteIntent,
+      });
+    } catch {
+      if (!isCurrent()) return;
+      submission.current = null;
+      setProgress(false);
+      showToast(errorText.failedToFetchCurrentBlock, <ToastErrorIcon />);
+    }
+  };
 
   const { activeVault: currentSender } = useVault({ vaultId: sender?.id }); // current state of vault
 
   const validateUTXOsForCachedTxn = () => {
     // perform UTXO validation for cached transaction
 
-    if (!cachedTxPrerequisites) return false;
-
-    const cachedInputUTXOs: InputUTXOs[] = idx(
-      cachedTxPrerequisites,
-      (_) => _[transactionPriority].inputs
-    );
+    const cachedInputUTXOs = reviewInputs(snapshot.state, transactionPriority);
     if (!cachedInputUTXOs) return false;
 
     const confirmedUTXOs: InputUTXOs[] = idx(currentSender, (_) => _.specs.confirmedUTXOs) || [];
@@ -434,7 +446,7 @@ function SendConfirmation({ route }) {
   };
 
   useEffect(() => {
-    if (serializedPSBTEnvelops && serializedPSBTEnvelops.length && inProgress) {
+    if (serializedPSBTEnvelops?.length && inProgress && refresh.ownsAttempt()) {
       if (isCachedTransaction) {
         // perform UTXO validation for cached transaction
         const isValid = validateUTXOsForCachedTxn();
@@ -541,7 +553,7 @@ function SendConfirmation({ route }) {
   };
 
   useEffect(() => {
-    if (walletSendSuccessful) {
+    if (walletSendSuccessful && submission.current && refresh.ownsAttempt()) {
       if (tipMessage.length) createZendeskTipTicket();
       else {
         setProgress(false);
@@ -551,9 +563,13 @@ function SendConfirmation({ route }) {
   }, [walletSendSuccessful]);
 
   useEffect(() => {
-    if (sendPhaseTwoFailed) setProgress(false);
+    if (!refresh.ownsAttempt()) return;
+    if (sendPhaseTwoFailed) {
+      submission.current = null;
+      setProgress(false);
+    }
     if (failedSendPhaseTwoErrorMessage) {
-      showToast(`${errorText.failedToSendTransaction} ${failedSendPhaseTwoErrorMessage}`);
+      showToast(sendError(`${errorText.failedToSendTransaction} ${failedSendPhaseTwoErrorMessage}`, errorText.sendSyncFailed));
     }
   }, [sendPhaseTwoFailed]);
 
@@ -697,11 +713,11 @@ function SendConfirmation({ route }) {
               />,
             ])}
 
-            {!isDonation && (
+            {showPrioritySelector(isDonation) && (
               <TouchableOpacity
                 testID="btn_transactionPriority"
-                onPress={() => setTransPriorityModalVisible(true)}
-                disabled={isCachedTransaction} // disable change priority for AutoTransfers
+                onPress={() => { if (refresh.check()) setTransPriorityModalVisible(true); }}
+                disabled={isCachedTransaction || inProgress || !!approval}
               >
                 <TransactionPriorityDetails
                   disabled={isCachedTransaction}
@@ -783,10 +799,12 @@ function SendConfirmation({ route }) {
             else navigation.goBack();
           }}
           primaryCallback={() => {
+            if (approval || inProgress || submission.current || !refresh.check()) return;
             dispatch(credsAuthenticated(false));
-            setConfirmPassVisible(true);
+            setApproval(() => onProceed);
           }}
-          primaryLoading={inProgress}
+          primaryLoading={inProgress || refresh.pending}
+          primaryDisable={refresh.pending || inProgress}
         />
       </Box>
       <KeeperModal
@@ -817,8 +835,8 @@ function SendConfirmation({ route }) {
         )}
       />
       <KeeperModal
-        visible={confirmPassVisible}
-        close={() => setConfirmPassVisible(false)}
+        visible={!!approval}
+        close={() => setApproval(null)}
         title={walletTranslations.confirmPassTitle}
         subTitleWidth={wp(240)}
         subTitle=""
@@ -829,9 +847,9 @@ function SendConfirmation({ route }) {
           <PasscodeVerifyModal
             useBiometrics
             close={() => {
-              setConfirmPassVisible(false);
+              setApproval(null);
             }}
-            onSuccess={onProceed}
+            onSuccess={approval}
           />
         )}
       />

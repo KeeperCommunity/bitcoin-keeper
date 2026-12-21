@@ -293,3 +293,33 @@ test('new A login refresh runs after stale A lease from A to B to A', async () =
   assert.equal(f.collections.Wallet[0].specs.balances.confirmed, 777);
   assert.equal(f.collections.Wallet[0].specs.balances.unconfirmed, 2000);
 });
+
+test('a dedicated send request cannot succeed for a filtered, empty or different vault', async () => {
+  const f = refreshFixture('Vault');
+  const vault = f.collections.Vault[0];
+  const requestId = 'send-test';
+  const run = (selected) => f.run('refreshWalletsWorker', {
+    originAppId: f.app.id,
+    payload: { wallets: [selected], options: { hardRefresh: true, sendAttempt: requestId }, requestId },
+  });
+  assert.equal(await run({ ...vault, networkType: enums.NetworkType.MAINNET }), false);
+  assert.equal(await run({ ...vault, type: enums.WalletType.PRE_MIX }), false);
+  const sync = f.scope.WalletOperations.syncWalletsViaElectrumClient;
+  f.scope.WalletOperations.syncWalletsViaElectrumClient = () => ({ synchedWallets: [] });
+  assert.equal(await run(vault), false);
+  f.scope.WalletOperations.syncWalletsViaElectrumClient = () => ({
+    synchedWallets: [{ synchedWallet: { ...vault, id: 'other' }, newUTXOs: [] }],
+  });
+  assert.equal(await run(vault), false);
+  assert.equal(f.collections.Vault[0].specs.balances.unconfirmed, 0);
+  f.scope.WalletOperations.syncWalletsViaElectrumClient = sync;
+  const pending = run(vault);
+  await f.waitForSync();
+  const results = () => f.actions.filter((a) => a.type === 'finishRefreshRequest')
+    .map((a) => a.payload.succeeded);
+  assert.deepEqual(results(), [false, false, false, false]);
+  f.complete();
+  assert.equal(await pending, true);
+  assert.equal(f.collections.Vault[0].specs.balances.unconfirmed, 1000);
+  assert.deepEqual(results(), [false, false, false, false, true]);
+});

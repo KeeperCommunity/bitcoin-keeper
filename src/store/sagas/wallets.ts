@@ -820,7 +820,7 @@ function* refreshWalletsWorker({
   originBackupWriteIntent?: BackupWriteIntent;
   payload: {
     wallets: (Wallet | Vault)[];
-    options: { hardRefresh?: boolean; addNotifications?: boolean; dustScan?: boolean };
+    options: { hardRefresh?: boolean; addNotifications?: boolean; dustScan?: boolean; sendAttempt?: string };
     requestId?: string;
   };
 }) {
@@ -877,6 +877,8 @@ function* refreshWalletsWorker({
         throw new Error(WALLET_SYNC_SCOPE_CHANGED);
     };
     wallets = wallets.filter((wallet) => wallet.networkType === refreshScope.networkType);
+    if (options.sendAttempt && (wallets.length !== 1 || options.sendAttempt !== requestId))
+      return false;
     if (wallets.length === 0) {
       succeeded = true;
       return true;
@@ -1000,6 +1002,16 @@ function* refreshWalletsWorker({
       assertCurrentScope
     );
     assertCurrentScope();
+
+    if (options.sendAttempt) {
+      const result = synchedWallets?.[0]?.synchedWallet;
+      if (
+        synchedWallets?.length !== 1 ||
+        result?.id !== wallets[0].id ||
+        result?.entityKind !== wallets[0].entityKind ||
+        result?.networkType !== refreshScope.networkType
+      ) return false;
+    }
 
     let labels: { ref: string; label: string; isSystem: boolean }[];
 

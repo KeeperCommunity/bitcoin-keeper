@@ -66,6 +66,8 @@ import {
   signTransactionWithSigningServer,
   signTransactionWithTapsigner,
 } from './signWithSD';
+import { useSendRefresh } from '../Send/useSendRefresh';
+import { sendError } from '../Send/sendReview';
 import SendSuccessfulContent from '../Send/SendSuccessfulContent';
 import WalletHeader from 'src/components/WalletHeader';
 import Relay from 'src/services/backend/Relay';
@@ -177,6 +179,10 @@ function SignTransactionScreen() {
 
   const cachedTxn = useAppSelector((state) => state.cachedTxn);
   const cachedTxid = useAppSelector((state) => state.sendAndReceive.sendPhaseTwo.cachedTxid);
+  const refresh = useSendRefresh(sender, sendConfirmationRouteParams?.selectedUTXOs,
+    tnxDetails.transactionPriority, sendConfirmationRouteParams?.isDonation, 'broadcast');
+  const broadcastAttempt = useRef<string>(null);
+  const originalTx = useRef(cachedTxid).current;
   const snapshot: cachedTxSnapshot = cachedTxn.snapshots[cachedTxid];
 
   const [snapshotOptions, setSnapshotOptions] = useState(snapshot?.options || {});
@@ -186,6 +192,7 @@ function SignTransactionScreen() {
   const { conciergeUser } = useAppSelector((state) => state?.concierge);
 
   useEffect(() => {
+    if (cachedTxid !== originalTx || !refresh.sameOwner()) return;
     if (sendAndReceive.sendPhaseThree.txid) {
       // transaction successful
       dispatch(dropTransactionSnapshot({ cachedTxid }));
@@ -213,7 +220,7 @@ function SignTransactionScreen() {
   }, [relayVaultError, realyVaultErrorMessage]);
 
   useEffect(() => {
-    if (sendSuccessful) {
+    if (sendSuccessful && broadcastAttempt.current && refresh.ownsAttempt()) {
       if (tipMessage.length) createZendeskTipTicket();
       else {
         setBroadcasting(false);
@@ -234,14 +241,15 @@ function SignTransactionScreen() {
 
   useEffect(() => {
     return () => {
-      dispatch(sendPhaseThreeReset());
+      if (refresh.sameOwner()) dispatch(sendPhaseThreeReset());
     };
   }, []);
 
   useEffect(() => {
     if (sendFailedMessage && broadcasting) {
       setBroadcasting(false);
-      showToast(sendFailedMessage);
+      broadcastAttempt.current = null;
+      showToast(sendError(sendFailedMessage, errorText.sendSyncFailed));
     }
   }, [sendFailedMessage, broadcasting]);
 
@@ -798,20 +806,26 @@ function SignTransactionScreen() {
       <Box style={styles.buttonContainer}>
         <Buttons
           fullWidth
-          primaryDisable={!areSignaturesSufficient()}
-          primaryLoading={broadcasting}
+          primaryDisable={!areSignaturesSufficient() || refresh.pending || broadcasting || !!sendSuccessful}
+          primaryLoading={broadcasting || refresh.pending}
           primaryText={common.broadCast}
           primaryCallback={() => {
             if (areSignaturesSufficient()) {
+              if (broadcastAttempt.current || sendSuccessful || cachedTxid !== originalTx ||
+                  sender.id !== vaultId || defaultVault.id !== vaultId || !refresh.claimBroadcast()) return;
+              broadcastAttempt.current = refresh.attempt;
               setBroadcasting(true);
-              dispatch(
-                sendPhaseThree({
+              dispatch(sendPhaseThreeReset());
+              dispatch({
+                isCurrent: () => broadcastAttempt.current === refresh.attempt && refresh.ownsAttempt(),
+                canSubmit: () => refresh.check(false, false),
+                ...sendPhaseThree({
                   wallet: defaultVault,
                   txnPriority: tnxDetails.transactionPriority,
                   note,
                   miniscriptTxElements,
-                }, originAppId)
-              );
+                }, originAppId),
+              });
             } else {
               showToast(errorText.notEnoughtSignature);
             }
