@@ -172,7 +172,8 @@ test('draft opening and updates retain the expected host checks without a releas
     const triggeredFiles = Object.entries(workflows).filter(([, workflow]) =>
       triggered(workflow, 'pull_request', action, 'sprint')).map(([filename]) => filename).sort();
     const expected = [
-      'android-diagnostic-build.yml', 'codeql.yml', 'keeper-canonical-native-contracts.yml', 'keeper-hosted-native.yml',
+      'android-diagnostic-build.yml', 'codeql.yml', 'keeper-canonical-native-contracts.yml',
+      'keeper-cloud-reader-contracts.yml', 'keeper-hosted-native.yml',
       'keeper-release-acceptance.yml', 'keeper-release-origin-contracts.yml',
       'keeper-release-preparation-contracts.yml', 'keeper-ruby-lock-contracts.yml',
       'keeper-validation-tests.yml', 'public-backend.yml', 'test.yml',
@@ -181,6 +182,25 @@ test('draft opening and updates retain the expected host checks without a releas
     assert.deepEqual(triggeredFiles, expected.sort());
     assert.ok(triggered(workflows['keeper-local-validation.yml'], 'pull_request_target', action, 'sprint'));
   }
+});
+
+test('cloud reader PR contracts stay path-limited and run only the offline reader test', () => {
+  const workflow = workflows['keeper-cloud-reader-contracts.yml'];
+  assert.deepEqual(workflow.on.pull_request, { paths: [
+    '.github/workflows/keeper-cloud-readers.yml',
+    '.github/workflows/keeper-cloud-reader-contracts.yml',
+    '.github/tests/cloud-readers.test.cjs',
+  ] });
+  assert.deepEqual(workflow.permissions, { contents: 'read' });
+  assert.deepEqual(Object.keys(workflow.jobs), ['contracts']);
+  const job = workflow.jobs.contracts;
+  assert.equal(job.environment, undefined);
+  assert.equal(job.secrets, undefined);
+  assert.deepEqual(job.steps.map(step => step.uses?.split('@')[0] || step.run),
+    ['actions/checkout', 'actions/setup-node', 'node --test .github/tests/cloud-readers.test.cjs']);
+  assert.equal(job.steps[0].with['persist-credentials'], 'false');
+  assert.equal(job['continue-on-error'], undefined);
+  for (const step of job.steps) assert.equal(step['continue-on-error'], undefined);
 });
 
 test('canonical provenance contracts stay read-only and separate from manual native execution', () => {
