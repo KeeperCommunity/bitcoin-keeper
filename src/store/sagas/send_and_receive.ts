@@ -140,14 +140,15 @@ function* sendPhaseOneWorker({ payload, isCurrent, onPrepared }: SendPhaseOneAct
 
 export const sendPhaseOneWatcher = createWatcher(sendPhaseOneWorker, SEND_PHASE_ONE);
 
-function* sendPhaseTwoWorker({ payload, isCurrent, canSubmit, originAppId, originBackupAccountSession, originBackupWriteIntent }:
-  SendPhaseTwoAction & SendGuard & { originAppId?: string; originBackupAccountSession?: number; originBackupWriteIntent?: BackupWriteIntent }) {
-  if (!ELECTRUM_CLIENT.isClientConnected) {
-    ElectrumClient.resetCurrentPeerIndex();
-    yield call(connectToNodeWorker, {
-      originAppId, originBackupAccountSession, originBackupWriteIntent,
-    });
-  }
+function* sendPhaseTwoWorker({
+  payload, isCurrent, canSubmit, beginWalletBroadcast,
+  originAppId, originBackupAccountSession, originBackupWriteIntent,
+}: SendPhaseTwoAction & SendGuard & {
+  beginWalletBroadcast?: () => (txid?: string) => void;
+  originAppId?: string;
+  originBackupAccountSession?: number;
+  originBackupWriteIntent?: BackupWriteIntent;
+}) {
   const sendPhaseOneResults: SendPhaseOneExecutedPayload = yield select(
     (state) => state.sendAndReceive.sendPhaseOne
   );
@@ -167,7 +168,14 @@ function* sendPhaseTwoWorker({ payload, isCurrent, canSubmit, originAppId, origi
       .getCollection(RealmSchema.Signer)
       .forEach((signer) => (signerMap[getKeyUID(signer as Signer)] = signer));
   }
+  let walletSent = false;
   try {
+    if (!ELECTRUM_CLIENT.isClientConnected) {
+      ElectrumClient.resetCurrentPeerIndex();
+      yield call(connectToNodeWorker, {
+        originAppId, originBackupAccountSession, originBackupWriteIntent,
+      });
+    }
     if (isCurrent && !isCurrent()) return;
     if (canSubmit && !canSubmit()) throw new Error('SEND_REFRESH_REQUIRED');
     const { txid, serializedPSBTEnvelops, cachedTxid, finalOutputs, inputs } = yield call(
@@ -179,13 +187,15 @@ function* sendPhaseTwoWorker({ payload, isCurrent, canSubmit, originAppId, origi
       customTxPrerequisites,
       signerMap,
       miniscriptTxElements,
-      canSubmit
+      canSubmit,
+      beginWalletBroadcast
     );
 
     if (isCurrent && !isCurrent()) return;
     switch (wallet.entityKind) {
       case EntityKind.WALLET:
         if (!txid) throw new Error('Send failed: unable to generate txid');
+        walletSent = true;
         yield put(
           sendPhaseTwoExecuted({
             successful: true,
@@ -220,7 +230,7 @@ function* sendPhaseTwoWorker({ payload, isCurrent, canSubmit, originAppId, origi
       );
     }
   } catch (err) {
-    if (isCurrent && !isCurrent()) return;
+    if (walletSent || (isCurrent && !isCurrent())) return;
     if ([ELECTRUM_NOT_CONNECTED_ERR, ELECTRUM_NOT_CONNECTED_ERR_TOR].includes(err?.message)) {
       yield put(setElectrumNotConnectedErr(err?.message));
     }

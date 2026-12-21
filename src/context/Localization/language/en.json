@@ -2125,6 +2125,7 @@
     "sendSyncRetry": "Could not verify this wallet. Check your node connection and tap to retry.",
     "sendInputsChanged": "Transaction details changed. Go back and review the recipient, amount and inputs.",
     "sendBroadcastReady": "Wallet synced. Tap Broadcast again to send.",
+    "walletSendUncertain": "This payment may already have been sent. Go back, sync the wallet and check its history before starting a new payment.",
     "sendSyncFailed": "This transaction could not be sent. Please sync the wallet and try again.",
     "invalidPhase": "Invalid phase/path selection",
     "failedToFetchCurrentBlock": "Failed to fetch current block height. Please check your internet connection and retry.",

@@ -2132,7 +2132,8 @@ export default class WalletOperations {
       selectedPhase: number;
       selectedPaths: number[];
     },
-    canSubmit?: () => boolean
+    canSubmit?: () => boolean,
+    beginWalletBroadcast?: () => (txid?: string) => void
   ): Promise<
     | {
         serializedPSBTEnvelops: SerializedPSBTEnvelop[];
@@ -2224,7 +2225,16 @@ export default class WalletOperations {
       const txHex = tx.extractTransaction().toHex();
       const finalOutputs = tx.txOutputs;
 
-      const txid = await this.broadcastTransaction(wallet, txHex, inputs);
+      // Local creation and finalization can fail safely. Once handed to the
+      // node, a lost reply does not establish that the payment failed.
+      if (beginWalletBroadcast) ElectrumClient.checkConnection();
+      const settle = beginWalletBroadcast?.();
+      let txid: string;
+      try {
+        txid = await this.broadcastTransaction(wallet, txHex, inputs);
+      } finally {
+        settle?.(txid);
+      }
 
       return {
         txid,

@@ -2106,6 +2106,7 @@
     "sendSyncRetry": "No se pudo verificar la cartera. Comprueba la conexión al nodo y toca para reintentar.",
     "sendInputsChanged": "Los datos de la transacción cambiaron. Vuelve y revisa el destinatario, el importe y las entradas.",
     "sendBroadcastReady": "Cartera sincronizada. Toca de nuevo Transmitir para enviar.",
+    "walletSendUncertain": "Es posible que el pago ya se haya enviado. Vuelve atrás, sincroniza la cartera y revisa el historial antes de iniciar otro pago.",
     "sendSyncFailed": "No se pudo enviar la transacción. Sincroniza la cartera e inténtalo de nuevo.",
     "invalidPhase": "Invalid phase/path selection",
     "failedToFetchCurrentBlock": "Failed to fetch current block height. Please check your internet connection and retry.",

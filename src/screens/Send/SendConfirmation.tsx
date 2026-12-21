@@ -21,6 +21,7 @@ import {
   customPrioritySendPhaseOneStatusReset,
   sendPhaseTwoReset,
 } from 'src/store/reducers/send_and_receive';
+import { store } from 'src/store/store';
 import { useAppSelector } from 'src/store/hooks';
 import { useDispatch } from 'react-redux';
 import KeeperModal from 'src/components/KeeperModal';
@@ -100,6 +101,16 @@ export enum ASSISTED_VAULT_ENTITIES {
   AK2 = 'AK2',
 }
 
+// A new phase-one preparation gets its own review. Remounting, changing
+// priority or refocusing the same preparation never authorizes a second send.
+type WalletOutcome = { walletKey: string; txid?: string; tipRequested?: boolean };
+const walletOutcomes = new WeakMap<object, WalletOutcome>();
+const pendingWallets = new Set<string>();
+const walletReviewKey = (appId: string, sender: Wallet | Vault) =>
+  sender?.entityKind === EntityKind.WALLET
+    ? JSON.stringify([appId, sender.networkType, sender.id])
+    : null;
+
 function SendConfirmation({ route }) {
   const { colorMode } = useColorMode();
   const { showToast } = useToastMessage();
@@ -173,13 +184,14 @@ function SendConfirmation({ route }) {
     (state) => state.sendAndReceive.sendPhaseTwo.serializedPSBTEnvelops
   );
 
+  const phaseTwo = useAppSelector((state) => state.sendAndReceive.sendPhaseTwo);
   const {
     txid: walletSendSuccessful,
     hasFailed: sendPhaseTwoFailed,
     failedErrorMessage: failedSendPhaseTwoErrorMessage,
     cachedTxid, // generated for new transactions as well(in case they get cached)
     cachedTxPriority,
-  } = useAppSelector((state) => state.sendAndReceive.sendPhaseTwo);
+  } = phaseTwo;
   const cachedTxn = useAppSelector((state) => state.cachedTxn);
   const delayedTransactions = useAppSelector((state) => state.storage.delayedTransactions) || {};
   const snapshot: cachedTxSnapshot = cachedTxn.snapshots[cachedTxid];
@@ -285,6 +297,24 @@ function SendConfirmation({ route }) {
 
   const refresh = useSendRefresh(sender, selectedUTXOs, transactionPriority, isDonation,
     isCachedTransaction ? 'cached' : 'new', { addresses, amounts, edit: originalAmounts });
+  const preparation = useAppSelector((state) => state.sendAndReceive.sendPhaseOne);
+  const walletKey = walletReviewKey(originAppId, sender);
+  // A refresh begun during a pending payment may predate its acceptance.
+  const openedDuringSend = useRef(pendingWallets.has(walletKey)).current;
+  const canReview = () => {
+    const outcome = walletOutcomes.get(preparation);
+    if (walletKey && (openedDuringSend || pendingWallets.has(walletKey) || outcome)) {
+      if (refresh.ownsAttempt()) {
+        showToast(
+          outcome?.walletKey === walletKey && outcome?.txid
+            ? walletTranslations.transactionBroadcasted
+            : errorText.walletSendUncertain
+        );
+      }
+      return false;
+    }
+    return refresh.check();
+  };
   const submission = useRef<object>(null);
   const approvalToken = useRef<object>(null);
   const cancelApproval = () => {
@@ -301,7 +331,7 @@ function SendConfirmation({ route }) {
   }, [refresh.revision]);
 
   const onProceed = async () => {
-    if (submission.current || priorityRef.current !== transactionPriority || !refresh.check()) return;
+    if (submission.current || priorityRef.current !== transactionPriority || !canReview()) return;
     if (isCachedTransaction) {
       setProgress(true);
       return;
@@ -315,9 +345,24 @@ function SendConfirmation({ route }) {
 
     const token = {};
     submission.current = token;
-    const isCurrent = () => submission.current === token && refresh.ownsAttempt();
+    let submitted = false;
+    const isCurrent = () => submitted
+      ? refresh.sameOwner() && store.getState().sendAndReceive.sendPhaseOne === preparation
+      : submission.current === token && refresh.ownsAttempt();
     const canSubmit = () => isCurrent() && priorityRef.current === transactionPriority &&
       refresh.check(false, false);
+    const beginWalletBroadcast = () => {
+      if (!canSubmit() || pendingWallets.has(walletKey) || walletOutcomes.has(preparation))
+        throw new Error('SEND_REFRESH_REQUIRED');
+      submitted = true;
+      pendingWallets.add(walletKey);
+      const outcome: WalletOutcome = { walletKey };
+      walletOutcomes.set(preparation, outcome);
+      return (txid?: string) => {
+        outcome.txid = txid;
+        pendingWallets.delete(walletKey);
+      };
+    };
     const originBackupAccountSession = currentBackupAccountSession();
     const originBackupWriteIntent = originAppId ? captureBackupWriteIntent(originAppId) : undefined;
     dispatch(sendPhaseTwoReset());
@@ -344,6 +389,7 @@ function SendConfirmation({ route }) {
         }, originAppId),
         isCurrent,
         canSubmit,
+        beginWalletBroadcast,
         originBackupAccountSession,
         originBackupWriteIntent,
       });
@@ -549,15 +595,21 @@ function SendConfirmation({ route }) {
     }
   };
 
+  const displayed = useRef<string>(null);
   useEffect(() => {
-    if (walletSendSuccessful && submission.current && refresh.ownsAttempt()) {
-      if (tipMessage.length) createZendeskTipTicket();
-      else {
+    const outcome = walletOutcomes.get(preparation);
+    if (walletSendSuccessful && outcome?.walletKey === walletKey && outcome?.txid === walletSendSuccessful &&
+        displayed.current !== walletSendSuccessful && refresh.ownsAttempt()) {
+      displayed.current = walletSendSuccessful;
+      if (tipMessage.length && !outcome.tipRequested) {
+        outcome.tipRequested = true;
+        createZendeskTipTicket();
+      } else {
         setProgress(false);
         setVisibleModal(true);
       }
     }
-  }, [walletSendSuccessful]);
+  }, [walletSendSuccessful, isFocused, refresh.attempt]);
 
   useEffect(() => {
     if (!refresh.ownsAttempt()) return;
@@ -565,10 +617,12 @@ function SendConfirmation({ route }) {
       submission.current = null;
       setProgress(false);
     }
-    if (failedSendPhaseTwoErrorMessage) {
+    if (sendPhaseTwoFailed && walletOutcomes.has(preparation)) {
+      showToast(errorText.walletSendUncertain);
+    } else if (failedSendPhaseTwoErrorMessage) {
       showToast(sendError(`${errorText.failedToSendTransaction} ${failedSendPhaseTwoErrorMessage}`, errorText.sendSyncFailed));
     }
-  }, [sendPhaseTwoFailed]);
+  }, [phaseTwo]);
 
   const createZendeskTipTicket = async () => {
     await Relay.createZendeskTicket({
@@ -793,10 +847,14 @@ function SendConfirmation({ route }) {
           secondaryText={isCachedTransaction ? common.discard : common.cancel}
           secondaryCallback={() => {
             if (isCachedTransaction) discardCachedTransaction();
-            else navigation.goBack();
+            else {
+              submission.current = null;
+              cancelApproval();
+              navigation.goBack();
+            }
           }}
           primaryCallback={() => {
-            if (approval || inProgress || submission.current || !refresh.check()) return;
+            if (approval || inProgress || submission.current || !canReview()) return;
             dispatch(credsAuthenticated(false));
             const token = {};
             approvalToken.current = token;
