@@ -48,8 +48,8 @@ or ingestion. Consult the publisher's existing audit records if needed.
   Check one successful ingestion and the resulting record and retrieval as below.
   Runs serialize by release ID and manual reruns are blocked. Separate
   publication events can still duplicate a write. Do not republish to recover.
-- **Send once.** This safety rule supersedes the retry scenario in the
-  [spec](../openspec/specs/rag-release-ingestion/spec.md). There is no verified
+- **Send once.** The [spec](../openspec/specs/rag-release-ingestion/spec.md)
+  limits each eligible run to one POST. There is no verified
   server-side deduplication guarantee. A timeout, disconnect or 5xx can follow
   a successful write. Treat any failed or interrupted submission as unconfirmed.
   Stop, audit stored and pending work as below, and require explicit recovery
