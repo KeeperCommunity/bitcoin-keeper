@@ -10,6 +10,10 @@ jest.mock('@gluestack-ui/themed-native-base', () => {
   return { Box: View, View, Text, useColorMode: () => ({ colorMode: 'light' }) };
 });
 
+function Icon() {
+  return <View testID="icon" />;
+}
+
 describe('Transaction controls', () => {
   it('keeps the review row sized and blocks both actions until loading ends', () => {
     const primaryCallback = jest.fn();
@@ -68,7 +72,6 @@ describe('Transaction controls', () => {
   });
 
   it('preserves explicit width, icons and a custom spinner color', () => {
-    const Icon = () => <View testID="icon" />;
     const screen = render(
       <Buttons
         primaryText="Send"

@@ -48,15 +48,15 @@ const sender = {
 };
 let guard: ReturnType<typeof useSendRefresh>;
 let tree: Renderer.ReactTestRenderer;
-let props;
+let fixtureProps;
 function Probe() {
   guard = useSendRefresh(
-    props.sender,
-    props.selected,
-    props.priority,
+    fixtureProps.sender,
+    fixtureProps.selected,
+    fixtureProps.priority,
     false,
-    props.mode,
-    props.review
+    fixtureProps.mode,
+    fixtureProps.review
   );
   return null;
 }
@@ -79,7 +79,7 @@ beforeEach(() => {
   mockSession = 1;
   mockFocused = true;
   mockWallet = sender;
-  props = { sender };
+  fixtureProps = { sender };
   mockState = {
     storage: { appId: 'a' },
     settings: { bitcoinNetworkType: 'TESTNET' },
@@ -124,7 +124,7 @@ test('ordinary send and max require the refreshed pool, selected inputs survive 
   expect(guard.check(true)).toBe(true);
   mockWallet = { ...sender, specs: { confirmedUTXOs: [coin, { ...coin, vout: 1 }] } };
   expect(guard.check(true)).toBe(false);
-  props.selected = [coin];
+  fixtureProps.selected = [coin];
   render();
   complete();
   expect(guard.check()).toBe(true);
@@ -148,7 +148,7 @@ test('a queued or failed refresh and elapsed time revoke approval', () => {
 });
 
 test('old callbacks cannot approve another wallet, session, network or draft', () => {
-  props.priority = TxPriority.LOW;
+  fixtureProps.priority = TxPriority.LOW;
   render();
   complete();
   const old = guard;
@@ -164,18 +164,18 @@ test('old callbacks cannot approve another wallet, session, network or draft', (
   mockSession--;
   mockState.sendAndReceive.sendPhaseOne = {};
   expect(old.check(false, false)).toBe(false);
-  props.sender = { ...sender, id: 'other' };
+  fixtureProps.sender = { ...sender, id: 'other' };
   render();
   expect(old.check()).toBe(false);
 });
 
 test('cached signing works offline, broadcast refresh is explicit and never dispatches a send', () => {
-  props.mode = 'cached';
-  props.priority = TxPriority.LOW;
+  fixtureProps.mode = 'cached';
+  fixtureProps.priority = TxPriority.LOW;
   render();
   expect(guard.check()).toBe(true);
   expect(mockDispatch).not.toHaveBeenCalled();
-  props.mode = 'broadcast';
+  fixtureProps.mode = 'broadcast';
   render();
   act(() => {
     expect(guard.check()).toBe(false);
@@ -227,8 +227,8 @@ test('only the current successful preparation advances once, even after a late c
 test('same-size replacement cancels preparation, clearing selection never spends the whole vault', () => {
   const other = { ...coin, vout: 1, value: 12000 };
   mockWallet = { ...sender, specs: { confirmedUTXOs: [coin, other] } };
-  props.sender = mockWallet;
-  props.selected = [coin];
+  fixtureProps.sender = mockWallet;
+  fixtureProps.selected = [coin];
   render();
   complete();
   const advance = jest.fn();
@@ -240,22 +240,22 @@ test('same-size replacement cancels preparation, clearing selection never spends
     advance
   );
   const first = mockDispatch.mock.calls[mockDispatch.mock.calls.length - 1][0];
-  props.selected = [other];
+  fixtureProps.selected = [other];
   render();
   expect(first.isCurrent()).toBe(false);
   first.onPrepared(true);
   expect(advance).not.toHaveBeenCalled();
   complete();
   expect(guard.check(true)).toBe(true);
-  props.selected = [];
+  fixtureProps.selected = [];
   render();
   complete();
   expect(guard.check(true)).toBe(false);
 });
 
 test('changing the recipient revokes approval even when the same address returns', () => {
-  props.priority = TxPriority.LOW;
-  props.review = { addresses: ['dest'], amounts: [4000] };
+  fixtureProps.priority = TxPriority.LOW;
+  fixtureProps.review = { addresses: ['dest'], amounts: [4000] };
   mockState.sendAndReceive.sendPhaseOne.outputs.txPrerequisites.low.outputs = [
     { address: 'dest', value: 4000 },
     { value: 1000 },
@@ -264,30 +264,30 @@ test('changing the recipient revokes approval even when the same address returns
   complete();
   const old = guard;
   expect(old.check()).toBe(true);
-  props.review.addresses = ['other'];
+  fixtureProps.review.addresses = ['other'];
   render();
   expect(old.check(false, false)).toBe(false);
   complete();
   expect(guard.check()).toBe(false);
-  props.review.addresses = ['dest'];
+  fixtureProps.review.addresses = ['dest'];
   render();
   complete();
   expect(old.check(false, false)).toBe(false);
   expect(guard.check()).toBe(true);
-  props.review.amounts = [4001];
+  fixtureProps.review.amounts = [4001];
   render();
   expect(guard.check()).toBe(false);
 });
 
 test('amount change while a preparation is pending permits a new action without late navigation', () => {
-  props.review = { addresses: ['dest'], edit: '10' };
+  fixtureProps.review = { addresses: ['dest'], edit: '10' };
   render();
   complete();
   const action: any = { type: 'SEND_PHASE_ONE', payload: { wallet: sender } };
   const advance = jest.fn();
   guard.prepare(action, advance);
   const first = mockDispatch.mock.calls[mockDispatch.mock.calls.length - 1][0];
-  props.review.edit = '11';
+  fixtureProps.review.edit = '11';
   render();
   first.onPrepared(true);
   expect(advance).not.toHaveBeenCalled();
@@ -298,8 +298,8 @@ test('amount change while a preparation is pending permits a new action without 
 });
 
 test('slow node ages from completion, another network and a replaced signed draft revoke the result', () => {
-  props.mode = 'broadcast';
-  props.priority = TxPriority.LOW;
+  fixtureProps.mode = 'broadcast';
+  fixtureProps.priority = TxPriority.LOW;
   const now = jest.spyOn(Date, 'now').mockReturnValue(1000);
   render();
   act(() => guard.retry());
