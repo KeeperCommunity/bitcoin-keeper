@@ -5,9 +5,12 @@ import { useQuery } from '@realm/react';
 import { RealmSchema } from 'src/storage/realm/enum';
 import { EntityKind, NetworkType, VaultType } from 'src/services/wallets/enums';
 import UTXOManagement from 'src/screens/UTXOManagement/UTXOManagement';
+import { validInputs } from 'src/screens/Send/sendReview';
+import { coinOwner } from 'src/screens/UTXOManagement/useCoinSelection';
 import KeeperModal from 'src/components/KeeperModal';
 import MiniscriptPathSelector from 'src/components/MiniscriptPathSelector';
 
+jest.mock('src/services/backup/transport', () => ({ currentBackupAccountSession: () => 1 }));
 const mockNavigate = jest.fn();
 const mockDispatch = jest.fn();
 const mockPaths = jest.fn();
@@ -19,6 +22,7 @@ jest.mock('react-redux', () => ({
   useDispatch: () => mockDispatch,
   useSelector: (select) =>
     select({
+      storage: { appId: 'app' },
       settings: { bitcoinNetworkType: 'TESTNET' },
       wallet: { walletSyncing: {} },
       sendAndReceive: {},
@@ -314,4 +318,71 @@ test('path callbacks expire on a same-count swap, wallet replacement and unmount
   act(() => screen.unmount());
   act(() => third.onPathSelected('unmounted'));
   expect(mockNavigate).not.toHaveBeenCalled();
+});
+
+test('the live mixed selection alone carries Use Coin through Send', () => {
+  refresh([a, blocked]);
+  press('btn_Select');
+  tap(0, 1);
+  act(() => warning().buttonCallback());
+  press('btn_primaryText');
+  const { sender, selectedUTXOs } = sent();
+  const owner = coinOwner(sender, 'app', 'TESTNET', 1);
+  const check = (selection = selectedUTXOs, scope = owner) =>
+    validInputs(sender.specs, sender.specs, selection, selectedUTXOs, false, false, { owner: scope });
+  expect(check()).toBe(true);
+  expect(check(JSON.parse(JSON.stringify(selectedUTXOs)))).toBe(false);
+  expect(check(selectedUTXOs, coinOwner(sender, 'app', 'TESTNET', 2))).toBe(false);
+  expect(check(selectedUTXOs, coinOwner(sender, 'app', 'MAINNET', 1))).toBe(false);
+  expect(check(selectedUTXOs, coinOwner({ ...sender, id: 'other' }, 'app', 'TESTNET', 1))).toBe(false);
+  refresh([a, { ...blocked, dustReason: 'initial' }]);
+  refresh([a, blocked]);
+  expect(check()).toBe(false);
+});
+
+test.each([{ dustReason: 'adjacent' }, { isManualOverride: false }, { address: 'other' }, { value: 12 }])(
+  'a changed blocked coin expires both warning and consent %j',
+  (change) => {
+    refresh([blocked]);
+    press('btn_Select');
+    tap(0);
+    const stale = warning().buttonCallback;
+    refresh([{ ...blocked, ...change }]);
+    expect(warning().visible).toBe(false);
+    tap(0);
+    act(() => stale());
+    expectTotal(0, 0);
+    act(() => warning().buttonCallback());
+    expectTotal(1, { ...blocked, ...change }.value);
+    refresh([blocked]);
+    expectTotal(0, 0);
+  }
+);
+
+test('a pending path cannot spend after the restriction clears or take a fresh approval', () => {
+  refresh([a, blocked], [], 'vault', true);
+  press('btn_Select');
+  tap(0, 1);
+  act(() => warning().buttonCallback());
+  const expired = openPath();
+  refresh([a, b], [], 'vault', true);
+  act(() => expired.onPathSelected('cleared'));
+  expect(mockNavigate).not.toHaveBeenCalled();
+
+  refresh([a, blocked], [], 'vault', true);
+  tap(1);
+  act(() => warning().buttonCallback());
+  const canceled = openPath();
+  act(() => canceled.onCancel());
+  const current = openPath();
+  act(() => canceled.onPathSelected('late'));
+  expect(mockNavigate).not.toHaveBeenCalled();
+  act(() => current.onPathSelected('current'));
+  expect(mockNavigate).toHaveBeenCalledTimes(1);
+  const { sender, selectedUTXOs, miniscriptSelectedSatisfier } = sent();
+  expect(miniscriptSelectedSatisfier).toBe('current');
+  expect(selectedUTXOs).toHaveLength(2);
+  expect(validInputs(sender.specs, sender.specs, selectedUTXOs, selectedUTXOs, false, false, {
+    owner: coinOwner(sender, 'app', 'TESTNET', 1),
+  })).toBe(true);
 });

@@ -449,6 +449,11 @@ function SendConfirmation({ route }) {
         }
       }
 
+      if (!refresh.bindSigningDraft()) {
+        submission.current = null;
+        setProgress(false);
+        return;
+      }
       navigation.dispatch(
         CommonActions.navigate('SignTransactionScreen', {
           isMoveAllFunds,

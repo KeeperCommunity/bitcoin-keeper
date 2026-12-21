@@ -43,7 +43,8 @@ import {
   formatDonateDustSummary,
   getDonateDustSummaryMeta,
 } from 'src/screens/UTXOManagement/donationDisclosure';
-import useCoinSelection, { SelectionContext } from './useCoinSelection';
+import { currentBackupAccountSession } from 'src/services/backup/transport';
+import useCoinSelection, { coinOwner, selectionKey, SelectionContext } from './useCoinSelection';
 
 const KEEPER_DONATION_ADDRESS_MAINNET = 'bc1qyqequr0824nwf7snzvq5gqsr6xscn62e3ttm06';
 const KEEPER_DONATION_ADDRESS_TESTNET = '2N1TSArdd2pt9RoqE3LXY55ixpRE9e5aot8';
@@ -54,6 +55,7 @@ function Footer({
   utxos,
   wallet,
   setEnableSelection,
+  finishSelection,
   enableSelection,
   selectedUTXOs,
   doNotSpendUTXOs,
@@ -61,6 +63,7 @@ function Footer({
 }: {
   utxos: UTXO[];
   wallet: Wallet | Vault;
+  finishSelection: () => boolean;
   setEnableSelection: (enabled: boolean) => void;
   enableSelection: boolean;
   selectedUTXOs: UTXO[];
@@ -79,7 +82,16 @@ function Footer({
     wallet.id,
     wallet.networkType,
     wallet.type,
-    selectedUTXOs.map(({ txId, vout, value, address }) => [txId, vout, value, address]),
+    // Clearing a restriction can keep the same outpoint selected.
+    selectedUTXOs.map((coin) => [
+      coin.txId,
+      coin.vout,
+      coin.value,
+      coin.address,
+      coin.spendability === 'doNotSpend',
+      !!coin.isManualOverride,
+      coin.dustReason,
+    ]),
   ]);
   const [path, setPath] = useState({ scope: '', key: 0 });
   const activePath = useRef<typeof path>(null);
@@ -98,7 +110,7 @@ function Footer({
     if (selectedUTXOs.length) {
       send.current = (satisfier) => {
         send.current = null;
-        setEnableSelection(false);
+        if (!finishSelection()) return;
         navigation.dispatch(
           CommonActions.navigate('Send', {
             sender: wallet,
@@ -111,7 +123,7 @@ function Footer({
     return () => {
       send.current = null;
     };
-  }, [navigation, wallet, selectedUTXOs, setEnableSelection]);
+  }, [navigation, wallet, selectedUTXOs, finishSelection]);
 
   // Open only after the selector has received this attempt's callbacks.
   useLayoutEffect(() => {
@@ -224,13 +236,24 @@ function ManageCoins({ wallet }: { wallet: Wallet | Vault }) {
     ],
     [wallet]
   );
-  const controls = useCoinSelection(utxos);
+  const appId = useAppSelector((state) => state.storage.appId);
+  const owner = coinOwner(wallet, appId, bitcoinNetworkType, currentBackupAccountSession());
+  const controls = useCoinSelection(utxos, owner);
   const { selectedUTXOs, selectionTotal, setEnableSelection } = controls;
   const enableSelection = !!controls.selection;
   const doNotSpendUTXOs = useMemo(
     () => utxos.filter((coin) => coin.spendability === 'doNotSpend'),
     [utxos]
   );
+
+  // Never substitute a newly restricted coin while the donation fee or
+  // preparation is pending.
+  const donationKey = useMemo(() => selectionKey(doNotSpendUTXOs), [doNotSpendUTXOs]);
+  useLayoutEffect(() => {
+    isExecutingDonation.current = false;
+    setIsCheckingDonation(false);
+    setDonationSheetVisible(false);
+  }, [owner, donationKey]);
 
   const { coinCount, totalSatsBeforeFees, hasManualDoNotSpendCoins } = useMemo(
     () => getDonateDustSummaryMeta(doNotSpendUTXOs),
@@ -332,6 +355,7 @@ function ManageCoins({ wallet }: { wallet: Wallet | Vault }) {
             <Footer
               utxos={utxos}
               wallet={wallet}
+              finishSelection={controls.finishSelection}
               setEnableSelection={setEnableSelection}
               enableSelection={enableSelection}
               selectedUTXOs={selectedUTXOs}

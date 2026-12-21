@@ -16,13 +16,12 @@ import { refreshWallets } from 'src/store/sagaActions/wallets';
 import { hasSendCheck } from 'src/store/sagas/walletRefreshCoordinator';
 import { store } from 'src/store/store';
 import {
-  matchesReview,
-  reviewInputs,
+  approvalFor,
+  coinOwner,
+  revokeApproval,
   selectionKey,
-  SendReview,
-  sendError,
-  validInputs,
-} from './sendReview';
+} from '../UTXOManagement/useCoinSelection';
+import { matchesReview, reviewInputs, SendReview, sendError, validInputs } from './sendReview';
 
 let sequence = 0;
 
@@ -56,13 +55,34 @@ export function useSendRefresh(
   const scope = useRef(null);
   const identity = JSON.stringify([sender?.id, sender?.entityKind, sender?.networkType, mode]);
   const selection = selectionKey(selected);
+  const owner = coinOwner(sender, appId, network, session);
+  // Popping any participating screen ends this send. A failed refresh
+  // leaves the same selection live for a retry.
+  const approval = approvalFor(selected);
+  useLayoutEffect(() => {
+    if (!approval) return undefined;
+    if (approval.owner !== owner || approval.selection !== selection) revokeApproval(selected);
+    return () => {
+      revokeApproval(selected);
+    };
+  }, [approval, owner, selection]);
+  useLayoutEffect(() => {
+    if (!approval || !draft) return;
+    if (
+      approval.preparation !== draft.sendPhaseOne ||
+      (approval.draftId && approval.draftId !== draft.sendPhaseTwo.cachedTxid) ||
+      draft.sendPhaseTwo.txid ||
+      draft.sendPhaseThree?.txid
+    )
+      revokeApproval(selected);
+  }, [approval, draft]);
   const selectionRequired = useRef(false);
   const recipients = JSON.stringify(review?.addresses);
   const details = JSON.stringify([priority, donation, review?.amounts, review?.edit]);
   // A -> B -> A must not restore a callback from the first visit to A.
   const revision = useMemo(
     () => ({}),
-    [identity, selection, recipients, details, network, focused, session, appId]
+    [identity, approval, selection, recipients, details, network, focused, session, appId]
   );
   const latest = useRef(revision);
   useLayoutEffect(() => {
@@ -172,6 +192,11 @@ export function useSendRefresh(
       return false;
     }
     if (
+      (approval &&
+        ((!priority && approval.preparation) ||
+          approvalFor(selected) !== approval ||
+          draft?.sendPhaseTwo?.txid ||
+          draft?.sendPhaseThree?.txid)) ||
       (selectionRequired.current && !selected?.length) ||
       (priority && review && !matchesReview(draft, priority, review))
     ) {
@@ -189,9 +214,14 @@ export function useSendRefresh(
         wallet.entityKind === sender.entityKind &&
         wallet.networkType === network &&
         (!priority || inputs?.length) &&
-        validInputs(wallet.specs, sender.specs, selected, inputs, donation, mode === 'broadcast')
+        validInputs(wallet.specs, sender.specs, selected, inputs, donation, mode === 'broadcast', {
+          owner,
+          preparation: priority ? draft.sendPhaseOne : undefined,
+          draftId: draft?.sendPhaseTwo?.cachedTxid,
+        })
       )
         return true;
+      revokeApproval(selected);
     } catch {
       // A closed Realm or invalidated object cannot establish spendability.
     }
@@ -215,6 +245,7 @@ export function useSendRefresh(
     const { wallet } = action.payload;
     if (
       wallet !== sender ||
+      (approval && action.payload.selectedUTXOs !== selected) ||
       selectionKey(action.payload.selectedUTXOs) !== selection ||
       submitting() ||
       !check()
@@ -228,8 +259,10 @@ export function useSendRefresh(
       onPrepared: (success: boolean, message?: string) => {
         if (finished || !submitting() || !check()) return;
         finished = true;
-        if (success) advance();
-        else {
+        if (success) {
+          if (approval) approval.preparation = store.getState().sendAndReceive.sendPhaseOne;
+          advance();
+        } else {
           preparing.current = null;
           showToast(
             !message
@@ -241,6 +274,19 @@ export function useSendRefresh(
         }
       },
     });
+  }
+
+  function bindSigningDraft() {
+    if (!approval)
+      return (
+        mode === 'cached' ||
+        donation ||
+        !selected?.some((coin) => coin.spendability === 'doNotSpend')
+      );
+    const id = draft.sendPhaseTwo.cachedTxid;
+    if (!id || approval.draftId || mode !== 'new' || !check()) return false;
+    approval.draftId = id;
+    return true;
   }
 
   function claimBroadcast() {
@@ -267,5 +313,6 @@ export function useSendRefresh(
     attempt,
     retry: start,
     claimBroadcast,
+    bindSigningDraft,
   };
 }
