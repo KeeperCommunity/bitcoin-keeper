@@ -4,10 +4,58 @@ This directory records the inputs needed to compare a Bitcoin Keeper Android
 release with a build from its public source. The comparison tool in
 [`scripts/compare-android-apks.py`](../scripts/compare-android-apks.py) is an
 inspection aid. It is **not** a WalletScrutiny build script, and this repository
-does not yet establish a reproducibility verdict for v2.6.3.
+does not establish independent release equivalence for v2.6.3 or R5–R7.
+
+## Check the released source
+
+Use a fresh clone. Compare both Git identifiers against an independently
+reviewed release record before running repository scripts.
+
+```sh
+set -e
+git clone --depth=1 --branch v2.6.7 https://github.com/KeeperCommunity/bitcoin-keeper.git keeper-r7
+cd keeper-r7
+test "$(git rev-parse HEAD)" = 07370ef380259fe79913ecda74883d5a6e54a2f5
+test "$(git rev-parse 'HEAD^{tree}')" = b4fb44bab8578ac99fea3f2214c46a1a960ca438
+test -z "$(git status --porcelain)"
+node scripts/verify-node-runtime.cjs
+node -e 'console.log(require("./.github/scripts/verify-ci-source.cjs").verifyRawCheckout(".", process.argv[1]))' "$(git rev-parse HEAD)"
+npm run version:check
+```
+
+Use Node 22.23.4. Expect 2,916 tracked files and 2.6.7 (Android 630,
+iOS 623). The raw check covers tracked bytes and executable bits. Ignored
+inputs and published binaries remain outside its scope. For earlier releases, use the corresponding tag and manifest.
+
+| Tag | Commit | Android code |
+| --- | --- | --- |
+| v2.6.5 | `7c7fe438a31f8b68d35b00b563d9cf4b8e523df9` | 628 |
+| v2.6.6 | `7eea15b15dbb6f10822894f5c120d11d6f649852` | 629 |
+
+## Verify direct download assets
+
+Place only the release APK, `SHA256SUM`, `SHA256SUM.asc` and
+`KEEPER_DETACHED_SIGN.sign` in a separate directory. With GnuPG, Android
+Build Tools (`aapt2`, `apksigner`) and independently trusted inputs, run
+from the matching checkout. Supply lowercase SHA-256 hex digests from an
+approved artifact record and the direct-download certificate respectively.
+Keep the authenticated public keyring outside the assets directory.
+
+```sh
+python3 scripts/release/verify_direct_apk.py --assets "$ASSETS" \
+  --manifest release/version.json --keyring "$KEYRING" \
+  --apk-sha256 "$APK_SHA256" --certificate-sha256 "$DIRECT_CERT_SHA256"
+```
+
+If the trusted inputs are missing, report that gap. Reading both expected
+digests from the APK under test would defeat the identity check. To exercise
+the verifier offline with mocked signature checks, run
+`python3 -B -m unittest discover -s scripts/release -p test_verify_direct_apk.py`.
+
+## Diagnostic builds
 
 The [Android diagnostic build workflow](../.github/workflows/android-diagnostic-build.yml)
-is set up to compile an APK and AAB from the combined draft with the live public
+is set up to compile an APK and AAB from the selected source with the live public
 channel URL and `ENVIRONMENT=PRODUCTION`, dummy service endpoints and IDs, and
 the checked-in debug key. It verifies the exact PR source and pinned Android
 inputs before Gradle, and checks that Gradle rejects a retired GasFree
@@ -44,8 +92,15 @@ For an SDK 33, arm64-v8a, xxhdpi, English-only profile, the four official
 Play-generated APKs were also retrieved and verified. All 42 corresponding
 code entries (six DEX files, Hermes, and 35 arm64 libraries) match the GitHub
 release APK byte for byte. This establishes published-channel code parity for
-that profile, not a rebuild from public source. A rebuilt AAB and split-set
-comparison are still needed.
+that profile, not a rebuild from public source. In later [#6097 reports](https://github.com/KeeperCommunity/bitcoin-keeper/issues/6097),
+WalletScrutiny rebuilt the v2.6.3 AAB. After recreating a shared dependency
+layout and Metro watch folder, they reported matching base code, profile and
+resources, with Play additions. Fourteen arm64 libraries still differed in
+compiler identification and build IDs. Config split `META-INF/` contents
+remained to be confirmed. This historical workaround supplies no R7 result.
+For each release, record a clean independent APK and AAB rebuild, toolchain,
+device profile and complete corresponding split diff. Investigate native
+path mapping and classify every remaining difference.
 
 | Play split | SHA-256 |
 | --- | --- |
@@ -125,9 +180,8 @@ differences in the placeholder rebuild.
 For the Android-only path, the diagnostic installed JavaScript packages with
 `yarn install --frozen-lockfile --ignore-scripts`, then ran the checked-in
 `patch-package` patches and the Android `rn-nodeify` step before invoking
-`./gradlew :app:assembleProductionRelease`. The root `setup.sh` cannot serve
-as a Linux build recipe unchanged: it runs iOS CocoaPods and writes a macOS SDK
-path. A future container recipe needs a Linux `local.properties`, the verified
+`./gradlew :app:assembleProductionRelease`. In v2.6.7, `setup.sh` runs only
+`rn-nodeify`. Configure the SDK separately. A container recipe needs the verified
 production environment input, and a disposable signing identity. It should
 also run `:app:bundleProductionRelease` for Play split comparisons. These
 commands describe the diagnostic path; they are not a complete reproducible
@@ -151,18 +205,20 @@ third-party build path have not yet been established.
 `android-inputs.json` pins the Node, Yarn, JDK, Gradle wrapper, lockfile, and
 Android SDK package versions chosen for the next independent build attempt.
 These are **chosen future inputs**, not a reconstruction of the v2.6.3
-publisher's environment. Before any production build, run:
+publisher's environment. Set `REVIEWED_COMMIT` to the independently
+reviewed 40-character commit. The preflight requires both NDK 27.0.12077973
+and 27.1.12297006, plus the local dependency install. Run it before building.
 
 ```sh
 python3 reproducibility/verify-android-inputs.py \
-  --source-commit <reviewed-40-character-commit> \
+  --source-commit "$REVIEWED_COMMIT" \
   --env-file /path/to/reviewed/.env.production \
   --android-sdk-root /path/to/android-sdk
 ```
 
 The tracked manifest contains seven source-audited environment names and no
 values. This is a **provisional future-release allowlist**: the GasFree pause
-is included in [combined draft PR #7035](https://github.com/KeeperCommunity/bitcoin-keeper/pull/7035),
+was discussed in [PR #7035](https://github.com/KeeperCommunity/bitcoin-keeper/pull/7035),
 and integration checks for four candidate omissions must be reviewed before
 using it for a release. Changing the list requires a tracked source change.
 The checker rejects

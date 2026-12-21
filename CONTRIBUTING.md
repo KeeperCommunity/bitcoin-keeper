@@ -120,8 +120,9 @@ do not request production secrets or treat an unavailable check as passing.
 This document defines review responsibilities; it does not claim that GitHub
 branch protection or approval rules have been configured or verified.
 
-GitHub runs app tests and separate public backend/bootstrap checks. The existing Electrum/wallet integration
-tests use public testnet nodes and fee services; an internet connection is needed.
+GitHub runs app tests and separate public backend/bootstrap checks. The wallet and vault Jest
+suites use [Electrum and fee fixtures](tests/services/electrumWalletFixture.ts).
+These tests provide no live network evidence.
 Coverage, where generated, measures the configured Electrum/wallet source
 directories, not every app screen. SonarCloud analysis on the development branch
 is deferred; passing tests are not a security analysis pass. See [CI notes](dev/local-backend/CI.md)

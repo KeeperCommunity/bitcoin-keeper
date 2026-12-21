@@ -1,8 +1,24 @@
 # Contributor setup verification
 
+## R5–R7 public pins
+
+The v2.6.5, v2.6.6 and v2.6.7 locks specify Relay
+`ee935359f22ff7932ea0a62e9084d4b49801f4aa` and SigningServer
+`3cc7728c27328e7b0358d1f91a32d8d13feba90a`. On Linux at v2.6.7,
+anonymous preparation fetched both commits, checked the six adapter files
+and applied the signing patch. A second prepare preserved both checkouts.
+The 11 original bootstrap tests passed and `dev env` created a mode 0600 file.
+With Node 22.23.4, the adapted SigningServer passed `npm ci --ignore-scripts`,
+`npm run compile` and 59 schema tests in `signerV3Schemas.test.ts`. The rest
+of the SigningServer suite was not run. The original smoke requests used
+2.5.15 and 2.6.3 as fixture versions. The updated helper takes both versions
+from `release/version.json`. Its regression uses mocked HTTP responses.
+For independent stack, persistence, isolation and native checks, follow
+[the handoff](HANDOFF.md). These checks remain unverified here.
+
 ## R4 public Relay repin — 9 October 2026
 
-The current source lock pins public Relay
+The R4 source lock pinned public Relay
 `fb93c887631a6f567155a88f8e93d566f9d32a53` and public SigningServer
 `3cc7728c27328e7b0358d1f91a32d8d13feba90a`. Compared with the previous
 Relay pin, the follow-up changes signer lookup cleanup and its regression tests;

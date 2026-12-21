@@ -107,6 +107,23 @@ class PreserveDeveloperWork(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'reserved for Metro'):
                     keeper.settings()
 
+    def test_backup_requests_use_checkout_version(self):
+        version = json.loads((Path(__file__).resolve().parents[2] / 'release/version.json').read_text())['version']
+        with patch.object(verify.urllib.request, 'build_opener') as opener:
+            send = opener.return_value.open
+            response = send.return_value
+            response.code = 200
+            response.read.side_effect = [
+                json.dumps({'exists': True, 'revision': 'a' * 64}).encode(),
+                b'{"updated":false}',
+            ]
+            with self.assertRaisesRegex(RuntimeError, 'Revisioned backup repair failed'):
+                verify.backup_roundtrip('3000', 'fixture')
+            snapshot, repair = [call.args[0] for call in send.call_args_list]
+            self.assertEqual(snapshot.get_header('Appversion'), version)
+            self.assertEqual(repair.get_header('Appversion'), version)
+            self.assertEqual(json.loads(repair.data)['version'], version)
+
     def test_invalid_two_fa_requires_the_pinned_token_failure(self):
         with patch.object(verify, 'request', return_value={
                 'err': 'Validation failed: verification token is either invalid or has expired'}):

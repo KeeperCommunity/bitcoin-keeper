@@ -16,7 +16,7 @@ development resources have a separate [access process](ACCESS.md).
 
 - Git, Python 3.9+, Docker Engine with Compose v2.20+ (or a newer Compose release). On macOS use Docker Desktop or Colima; Linux can use Docker Engine. Start the engine before setup. Reserve about 3–4 GB for Docker and run native builds sequentially on a 16 GB Mac.
 - Anonymous GitHub access to both public backends. First setup downloads sources, container images and dependencies. Subsequent starts can reuse them.
-- Mobile: Node 20.19.4+ (Node 22 is a suitable supported baseline), Yarn Classic 1.22.22. Use the committed `yarn.lock`.
+- Mobile: Node 22.23.4 or a later stable 22.x patch (CI uses 22.23.4), Yarn Classic 1.22.22. Use the committed `yarn.lock`.
 - Android: Android Studio, JDK 17, SDK platform 36, build tools 35.0.0, NDK 27.1.12297006, CMake 3.22.1 and platform tools. Set `JAVA_HOME` and `ANDROID_HOME`. These versions come from this app's Gradle files.
 - iOS: macOS, Xcode with an iOS simulator runtime, Ruby 3.3.0 (`.ruby-version`) and Bundler. Use the root `Gemfile.lock` and `ios/Podfile.lock`.
 
@@ -26,14 +26,27 @@ Native tool installation: [React Native 0.83 environment guide](https://reactnat
 
 ## First start
 
-Clone the public default branch:
+Clone the public default branch for development. For a released version, use the [tag and tree checks](../../reproducibility/README.md#check-the-released-source) instead.
 
 ```sh
 git clone https://github.com/KeeperCommunity/bitcoin-keeper.git
 cd bitcoin-keeper
 ```
 
-`dev up` fetches only public backend sources.
+To check the pinned sources without Docker, run the following in a fresh clone.
+Only preparation needs GitHub access. A repeated prepare preserves existing
+backend edits, so use a fresh directory for independent verification.
+
+```sh
+node scripts/verify-node-runtime.cjs
+./dev/local-backend/dev prepare
+git -C dev/local-backend/.sources/relay rev-parse HEAD
+git -C dev/local-backend/.sources/signing rev-parse HEAD
+python3 -B -m unittest discover -s dev/local-backend -p 'test_*.py'
+```
+
+Compare both commits with [sources.lock.json](sources.lock.json). The working
+trees include local adapters. See [verification limits](VERIFICATION.md).
 
 From this app checkout's root:
 
