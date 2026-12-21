@@ -15,8 +15,8 @@ function makeUTXO(
   return { txId, vout, value, address: `addr_${txId}`, height: 100, spendability, dustReason };
 }
 
-function makeTx(txid: string, tags?: string[], amount = 0, blockTime?: number): any {
-  return { txid, tags, amount, blockTime };
+function makeTx(txid: string, tags?: string[], amount = 0) {
+  return { txid, tags, amount };
 }
 
 function makeWallet(confirmedUTXOs: any[], unconfirmedUTXOs: any[], transactions: any[]): any {

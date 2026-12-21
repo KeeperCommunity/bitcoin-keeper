@@ -1,36 +1,36 @@
 import React, { useContext } from 'react';
 import SendGreen from 'src/assets/images/send-green.svg';
 import SendWhite from 'src/assets/images/send-white.svg';
-import { DerivationPurpose, EntityKind } from 'src/services/wallets/enums';
-import { LocalizationContext } from 'src/context/Localization/LocContext';
-import { Wallet } from 'src/services/wallets/interfaces/wallet';
-import { UTXO } from 'src/services/wallets/interfaces';
-import WalletUtilities from 'src/services/wallets/operations/utils';
-import idx from 'idx';
-import KeeperFooter from '../KeeperFooter';
 import { useColorMode } from '@gluestack-ui/themed-native-base';
+import { LocalizationContext } from 'src/context/Localization/LocContext';
+import type { UTXO } from 'src/services/wallets/interfaces';
+import type { Wallet } from 'src/services/wallets/interfaces/wallet';
+import type { Vault } from 'src/services/wallets/interfaces/vault';
+import KeeperFooter from '../KeeperFooter';
+
+const donationDefaults = {
+  doNotSpendUTXOs: [] as UTXO[],
+  onDonateDust: () => {},
+};
+
+type UTXOFooterProps = {
+  setEnableSelection: (enabled: boolean) => void;
+  enableSelection: boolean;
+  wallet: Wallet | Vault | null;
+  utxos: UTXO[];
+} & Partial<typeof donationDefaults>;
 
 function UTXOFooter({
   setEnableSelection,
   enableSelection,
-  wallet,
+  wallet: _wallet,
   utxos,
-  doNotSpendUTXOs = [] as UTXO[],
-  onDonateDust = () => {},
-}) {
+  doNotSpendUTXOs = donationDefaults.doNotSpendUTXOs,
+  onDonateDust = donationDefaults.onDonateDust,
+}: UTXOFooterProps) {
   const { translations } = useContext(LocalizationContext);
   const { wallet: walletTranslation } = translations;
   const { colorMode } = useColorMode();
-
-  const isVault = wallet?.entityKind === EntityKind.VAULT;
-  let isTaprootWallet = false;
-  if (!isVault) {
-    // case: single-sig hot wallet
-    const derivationPath = idx(wallet as Wallet, (_) => _.derivationDetails.xDerivationPath);
-    if (derivationPath && WalletUtilities.getPurpose(derivationPath) === DerivationPurpose.BIP86) {
-      isTaprootWallet = true;
-    }
-  }
 
   const footerItems = [
     {
