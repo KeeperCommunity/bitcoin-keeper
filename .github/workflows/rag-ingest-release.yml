@@ -1,0 +1,67 @@
+name: Ingest Release Notes to RAG
+
+'on':
+  release:
+    types: [published]
+
+permissions: {}
+
+concurrency:
+  group: rag-ingest-release-${{ github.event.release.id }}
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    # Private diagnostics and forks must never publish to Ask Keeper.
+    if: >-
+      github.repository == 'KeeperCommunity/bitcoin-keeper' &&
+      github.repository_id == '470904030' &&
+      toJSON(github.event.repository.private) == 'false' &&
+      toJSON(github.event.release.draft) == 'false' &&
+      toJSON(github.event.release.prerelease) == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Ingest release notes
+        env:
+          RAG_ADMIN_KEY: ${{ secrets.RAG_ADMIN_KEY }}
+        shell: python
+        run: |
+          import json
+          import os
+          import sys
+          from http.client import HTTPException, HTTPSConnection
+
+          # A previous attempt may already have inserted the notes.
+          if os.environ["GITHUB_RUN_ATTEMPT"] != "1":
+              sys.exit("Rerun blocked. Audit existing release notes before recovery.")
+          key = os.environ.get("RAG_ADMIN_KEY", "")
+          if not key.strip() or not key.isascii() or not key.isprintable():
+              sys.exit("RAG_ADMIN_KEY is missing or invalid.")
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event:
+              release = json.load(event)["release"]
+          tag = release["tag_name"]
+          if not isinstance(tag, str) or not tag.strip():
+              sys.exit("Missing release tag.")
+          payload = json.dumps({
+              "content": "Bitcoin Keeper " + tag + "\n\n" + (release.get("body") or ""),
+              "title": release.get("name") or "",
+              "metadata": {"type": "release_notes", "version": tag},
+          }).encode("utf-8")
+          headers = {"Content-Type": "application/json", "admin-key": key}
+
+          # The server may already have written the notes even after a timeout or 5xx.
+          recovery = "Audit stored and pending notes. Require explicit recovery authorization."
+          connection = HTTPSConnection("relay.bitcoinkeeper.app", timeout=20)
+          try:
+              connection.request("POST", "/addRagChunk", payload, headers)
+              status = connection.getresponse().status
+          except (OSError, HTTPException):
+              sys.exit(f"Release note delivery unconfirmed. {recovery}")
+          finally:
+              connection.close()
+
+          if not 200 <= status < 300:
+              sys.exit(f"Release note delivery unconfirmed (HTTP {status}). {recovery}")
+          print(f"Release notes accepted (HTTP {status}).")
