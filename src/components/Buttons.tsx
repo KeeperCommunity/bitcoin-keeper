@@ -3,6 +3,7 @@ import { StyleSheet, TouchableOpacity, ActivityIndicator } from 'react-native';
 import { View, Box, useColorMode } from '@gluestack-ui/themed-native-base';
 import { hp, wp } from 'src/constants/responsive';
 import Text from 'src/components/KeeperText';
+import Colors from 'src/theme/Colors';
 
 function Buttons({
   primaryText = '',
@@ -31,67 +32,71 @@ function Buttons({
 }) {
   const { colorMode } = useColorMode();
 
+  const primaryDisabled = primaryDisable || disableNoOverlay || primaryLoading;
+  const secondaryDisabled = secondaryDisable || disableNoOverlay || primaryLoading;
+  const primaryWidth = fullWidth && !secondaryText ? '100%' : width;
+  const defaultTextColor = `${colorMode}.buttonText`;
+  // Native ActivityIndicator needs the palette value behind the Gluestack token.
+  const defaultSpinnerColor = colorMode === 'dark' ? Colors.bodyText : Colors.headerWhite;
+  const spinnerColor =
+    primaryTextColor && primaryTextColor !== defaultTextColor
+      ? primaryTextColor
+      : defaultSpinnerColor;
+
   const onPrimaryInteraction = () => {
-    if (!primaryDisable && !disableNoOverlay) {
-      primaryCallback();
-    }
+    if (!primaryDisabled) primaryCallback();
   };
 
   const onSecondaryInteraction = () => {
-    if (!secondaryDisable && !disableNoOverlay) {
-      secondaryCallback();
-    }
+    if (!secondaryDisabled) secondaryCallback();
   };
 
   const getPrimaryButton = () => (
     <TouchableOpacity
       onPress={onPrimaryInteraction}
-      disabled={primaryDisable || disableNoOverlay || primaryLoading}
+      disabled={primaryDisabled}
+      accessibilityRole="button"
+      accessibilityLabel={primaryText}
+      accessibilityState={{ disabled: primaryDisabled, busy: primaryLoading }}
       activeOpacity={activeOpacity}
       testID="btn_primaryText"
-      style={{
-        width: secondaryText ? (primaryLoading ? '100%' : width) : fullWidth ? '100%' : width,
-      }}
+      style={[{ width: primaryWidth }, !!secondaryText && !width && styles.shrink]}
     >
       <Box
         style={[
           styles.createBtn,
+          primaryDisable && styles.disabled,
           {
-            opacity: primaryDisable ? 0.5 : 1,
             paddingHorizontal: width ? 0 : paddingHorizontal,
             paddingVertical,
             width,
-            justifyContent: 'center',
-            alignItems: 'center',
-            flexDirection: 'row',
-            gap: 8,
-            borderRadius: borderRadius,
+            borderRadius,
             borderWidth: border,
             borderColor: primaryBorderColor || 'transparent',
           },
         ]}
         backgroundColor={primaryBackgroundColor || `${colorMode}.pantoneGreen`}
       >
-        {primaryLoading ? (
+        {/* Keep the label and icons in layout while the spinner is visible. */}
+        <View style={[styles.content, primaryLoading && styles.hidden]}>
+          {LeftIcon && <LeftIcon />}
+          <Text
+            numberOfLines={1}
+            style={styles.btnText}
+            color={primaryTextColor || defaultTextColor}
+            fontWeight={primaryFontWeight}
+          >
+            {primaryText}
+          </Text>
+          {RightIcon && <RightIcon />}
+        </View>
+        {primaryLoading && (
           <ActivityIndicator
             testID="activityIndicator"
+            style={StyleSheet.absoluteFill}
             size={hp(20)}
-            animating
-            color={primaryTextColor || `${colorMode}.buttonText`}
+            color={spinnerColor}
           />
-        ) : (
-          <>
-            {LeftIcon && <LeftIcon />}
-            <Text
-              numberOfLines={1}
-              style={styles.btnText}
-              color={primaryTextColor || `${colorMode}.buttonText`}
-              fontWeight={primaryFontWeight}
-            >
-              {primaryText}
-            </Text>
-            {RightIcon && <RightIcon />}
-          </>
         )}
       </Box>
     </TouchableOpacity>
@@ -99,22 +104,26 @@ function Buttons({
 
   return (
     <View style={styles.container}>
-      {secondaryText !== '' && !primaryLoading && (
+      {!!secondaryText && (
         <TouchableOpacity
           style={[
             styles.cancelBtn,
-            {
-              opacity: secondaryDisable ? 0.5 : 1,
-              marginRight: primaryText ? wp(20) : 0,
-              borderRadius: borderRadius,
-            },
+            !!primaryText && styles.paired,
+            secondaryDisable && styles.disabled,
+            primaryLoading && styles.hidden,
+            { borderRadius },
           ]}
           onPress={onSecondaryInteraction}
-          disabled={secondaryDisable || disableNoOverlay}
+          disabled={secondaryDisabled}
+          accessibilityRole="button"
+          accessibilityLabel={secondaryText}
+          accessibilityState={{ disabled: secondaryDisabled }}
+          accessible={!primaryLoading}
+          aria-hidden={primaryLoading}
           activeOpacity={0.5}
-          testID="btn_secondaryText"
+          testID={primaryLoading ? undefined : 'btn_secondaryText'}
         >
-          <Box>{SecondaryIcon && SecondaryIcon}</Box>
+          {SecondaryIcon && <Box>{SecondaryIcon}</Box>}
           <Text
             numberOfLines={1}
             medium
@@ -137,9 +146,31 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   createBtn: {
-    paddingVertical: hp(15),
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  content: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    maxWidth: '100%',
+  },
+  shrink: {
+    flexShrink: 1,
+  },
+  disabled: {
+    opacity: 0.5,
+  },
+  hidden: {
+    opacity: 0,
+  },
+  paired: {
+    alignSelf: 'stretch',
+    marginRight: wp(20),
   },
   cancelBtn: {
+    minWidth: 44,
+    flexShrink: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -147,6 +178,7 @@ const styles = StyleSheet.create({
   },
   btnText: {
     fontSize: 14,
+    flexShrink: 1,
   },
 });
 

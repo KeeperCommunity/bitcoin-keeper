@@ -45,23 +45,24 @@ export function KeeperFooter({
         flexWrap="nowrap"
       >
         {footerItemsToRender.map((item) => {
+          const disabled = !!item.disabled;
           return (
             <TouchableOpacity
               testID={`btn_${item.text}`}
               key={item.text}
               style={[styles.IconWrapper, { width: itemWidth }]}
-              onPress={item.onPress}
-              disabled={item.disabled}
+              accessibilityRole="button"
+              accessibilityLabel={item.text}
+              accessibilityState={{ disabled }}
+              onPress={disabled ? undefined : item.onPress}
+              disabled={disabled}
             >
-              <Box style={[styles.iconContainer]}>
+              <Box style={styles.iconContainer}>
                 <item.Icon size={24} />
               </Box>
               <Text
                 color={`${colorMode}.primaryText`}
-                style={[
-                  styles.footerText,
-                  { maxWidth: (windowWidth * 0.9) / footerItemsToRender.length },
-                ]}
+                style={styles.footerText}
                 fontSize={fontSize}
                 numberOfLines={2}
                 semiBold
@@ -83,6 +84,7 @@ const styles = StyleSheet.create({
     marginBottom: hp(10),
   },
   footerText: {
+    maxWidth: '100%',
     textAlign: 'center',
     paddingHorizontal: 5,
   },
