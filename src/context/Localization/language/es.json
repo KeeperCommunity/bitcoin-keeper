@@ -2104,7 +2104,7 @@
     "sendSyncPending": "La cartera se está sincronizando. Espera a que termine antes de enviar.",
     "sendMaxSyncPending": "La cartera se está sincronizando. Espera a que termine antes de enviar el máximo.",
     "sendSyncRetry": "No se pudo verificar la cartera. Comprueba la conexión al nodo y toca para reintentar.",
-    "sendInputsChanged": "Las entradas de la cartera cambiaron. Vuelve y revisa el importe y las entradas seleccionadas.",
+    "sendInputsChanged": "Los datos de la transacción cambiaron. Vuelve y revisa el destinatario, el importe y las entradas.",
     "sendBroadcastReady": "Cartera sincronizada. Toca de nuevo Transmitir para enviar.",
     "sendSyncFailed": "No se pudo enviar la transacción. Sincroniza la cartera e inténtalo de nuevo.",
     "invalidPhase": "Invalid phase/path selection",

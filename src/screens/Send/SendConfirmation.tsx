@@ -196,28 +196,17 @@ function SendConfirmation({ route }) {
   const [otp, setOtp] = useState('');
   const { bitcoinNetworkType } = useAppSelector((state) => state.settings);
 
-  const [amounts, setAmounts] = useState(
-    isCachedTransaction
-      ? originalAmounts
-      : (
-          txRecipientsOptions?.[transactionPriority] ||
-          customTxRecipientsOptions?.[transactionPriority]
-        )?.map((recipient) => recipient.amount)
+  // A cached Send Max can have a different final amount after a priority change.
+  const reviewedRecipients = txRecipientsOptions?.[transactionPriority] ||
+    customTxRecipientsOptions?.[transactionPriority];
+  const amounts = React.useMemo(
+    () => reviewedRecipients?.map((recipient) => recipient.amount) ||
+      (isCachedTransaction ? originalAmounts : []),
+    [reviewedRecipients, isCachedTransaction, originalAmounts]
   );
 
   const [customEstBlocks, setCustomEstBlocks] = useState(0);
   const [estimationSign, setEstimationSign] = useState('≈');
-
-  useEffect(() => {
-    if (!isCachedTransaction) {
-      setAmounts(
-        (
-          txRecipientsOptions?.[transactionPriority] ||
-          customTxRecipientsOptions?.[transactionPriority]
-        )?.map((recipient) => recipient.amount)
-      );
-    }
-  }, [txRecipientsOptions, customTxRecipientsOptions, transactionPriority]);
 
   function checkUsualFee(data: any[]) {
     if (data.length === 0) {
@@ -295,18 +284,21 @@ function SendConfirmation({ route }) {
   const [inProgress, setProgress] = useState(false);
 
   const refresh = useSendRefresh(sender, selectedUTXOs, transactionPriority, isDonation,
-    isCachedTransaction ? 'cached' : 'new');
+    isCachedTransaction ? 'cached' : 'new', { addresses, amounts, edit: originalAmounts });
   const submission = useRef<object>(null);
+  const approvalToken = useRef<object>(null);
+  const cancelApproval = () => {
+    approvalToken.current = null;
+    setApproval(null);
+  };
   const priorityRef = useRef(transactionPriority);
   priorityRef.current = transactionPriority;
 
   useEffect(() => {
-    if (!isFocused) {
-      submission.current = null;
-      setApproval(null);
-      setProgress(false);
-    }
-  }, [isFocused]);
+    submission.current = null;
+    cancelApproval();
+    setProgress(false);
+  }, [refresh.revision]);
 
   const onProceed = async () => {
     if (submission.current || priorityRef.current !== transactionPriority || !refresh.check()) return;
@@ -463,7 +455,7 @@ function SendConfirmation({ route }) {
           note,
           vaultId: sender?.id,
           sender,
-          sendConfirmationRouteParams: route.params,
+          sendConfirmationRouteParams: { ...route.params, amounts, transactionPriority },
           miniscriptTxElements: {
             selectedPhase: miniscriptSelectedSatisfier?.selectedPhase.id,
             selectedPaths: miniscriptSelectedSatisfier?.selectedPaths.map((path) => path.id),
@@ -801,7 +793,13 @@ function SendConfirmation({ route }) {
           primaryCallback={() => {
             if (approval || inProgress || submission.current || !refresh.check()) return;
             dispatch(credsAuthenticated(false));
-            setApproval(() => onProceed);
+            const token = {};
+            approvalToken.current = token;
+            setApproval(() => () => {
+              if (approvalToken.current !== token) return;
+              cancelApproval();
+              onProceed();
+            });
           }}
           primaryLoading={inProgress || refresh.pending}
           primaryDisable={refresh.pending || inProgress}
@@ -836,7 +834,7 @@ function SendConfirmation({ route }) {
       />
       <KeeperModal
         visible={!!approval}
-        close={() => setApproval(null)}
+        close={cancelApproval}
         title={walletTranslations.confirmPassTitle}
         subTitleWidth={wp(240)}
         subTitle=""
@@ -846,9 +844,7 @@ function SendConfirmation({ route }) {
         Content={() => (
           <PasscodeVerifyModal
             useBiometrics
-            close={() => {
-              setApproval(null);
-            }}
+            close={cancelApproval}
             onSuccess={approval}
           />
         )}

@@ -77,7 +77,10 @@ export const SendTip = () => {
   const isDarkMode = colorMode === 'dark';
   const HexagonIconColor = ThemedColor({ name: 'HexagonIcon' });
   const [amountToSend, setAmountToSend] = useState<number | string>('');
-  const refresh = useSendRefresh(selectedWallet);
+  const refresh = useSendRefresh(selectedWallet, undefined, undefined, false, 'new', {
+    addresses: [tipAddress],
+    edit: amountToSend,
+  });
   const [showTimeLockModal, setShowTimeLockModal] = useState(false);
   const [timeUntilTimeLockExpires, setTimeUntilTimeLockExpires] = useState<string | null>(null);
   const [currentBlockHeight, setCurrentBlockHeight] = useState<number | null>(null);

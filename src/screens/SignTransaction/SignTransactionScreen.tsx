@@ -71,6 +71,7 @@ import { sendError } from '../Send/sendReview';
 import SendSuccessfulContent from '../Send/SendSuccessfulContent';
 import WalletHeader from 'src/components/WalletHeader';
 import Relay from 'src/services/backend/Relay';
+import { useSigningDraft } from './useSigningDraft';
 
 function SignTransactionScreen() {
   const route = useRoute();
@@ -120,7 +121,8 @@ function SignTransactionScreen() {
     vaultId,
   });
 
-  const { signers: vaultKeys } = defaultVault;
+  const vaultKeys = defaultVault?.signers || [];
+  const currentSigner = useSigningDraft(vaultId);
 
   const { signerMap } = useSignerMap();
   const { translations } = useContext(LocalizationContext);
@@ -180,7 +182,7 @@ function SignTransactionScreen() {
   const cachedTxn = useAppSelector((state) => state.cachedTxn);
   const cachedTxid = useAppSelector((state) => state.sendAndReceive.sendPhaseTwo.cachedTxid);
   const refresh = useSendRefresh(sender, sendConfirmationRouteParams?.selectedUTXOs,
-    tnxDetails.transactionPriority, sendConfirmationRouteParams?.isDonation, 'broadcast');
+    tnxDetails.transactionPriority, sendConfirmationRouteParams?.isDonation, 'broadcast', { addresses, amounts });
   const broadcastAttempt = useRef<string>(null);
   const originalTx = useRef(cachedTxid).current;
   const snapshot: cachedTxSnapshot = cachedTxn.snapshots[cachedTxid];
@@ -192,7 +194,7 @@ function SignTransactionScreen() {
   const { conciergeUser } = useAppSelector((state) => state?.concierge);
 
   useEffect(() => {
-    if (cachedTxid !== originalTx || !refresh.sameOwner()) return;
+    if (!cachedTxid || cachedTxid !== originalTx || !refresh.sameOwner()) return;
     if (sendAndReceive.sendPhaseThree.txid) {
       // transaction successful
       dispatch(dropTransactionSnapshot({ cachedTxid }));
@@ -264,7 +266,7 @@ function SignTransactionScreen() {
       }
     }
 
-    if (serverKey && serverKeySigner) {
+    if (serverKey && serverKeySigner && currentSigner(serverKey.xfp)) {
       // Server Key is one of the signers
       const serializedPSBTEnvelop = serializedPSBTEnvelops.find(
         (envelop) => envelop.xfp === serverKey.xfp
@@ -351,6 +353,7 @@ function SignTransactionScreen() {
       satochipPin?: string;
     } = {}) => {
       const activeId = xfp || activeXfp;
+      if (!currentSigner(activeId) || broadcastAttempt.current) return;
       const currentKey = vaultKeys.filter((vaultKey) => vaultKey.xfp === activeId)[0];
       const signer = signerMap[getKeyUID(currentKey)];
       if (serializedPSBTEnvelops && serializedPSBTEnvelops.length) {
@@ -373,6 +376,7 @@ function SignTransactionScreen() {
                 cvc: tapsignerCVC,
                 signer,
               });
+            if (!currentSigner(xfp) || broadcastAttempt.current) return;
             validatePSBT(
               serializedPSBTEnvelop.serializedPSBT,
               signedSerializedPSBT,
@@ -409,6 +413,7 @@ function SignTransactionScreen() {
                 pin: satochipPin,
                 signer,
               });
+            if (!currentSigner(xfp) || broadcastAttempt.current) return;
             validatePSBT(
               serializedPSBTEnvelop.serializedPSBT,
               signedSerializedPSBT,
@@ -445,6 +450,7 @@ function SignTransactionScreen() {
             serializedPSBT,
             xfp,
           });
+          if (!currentSigner(xfp) || broadcastAttempt.current) return;
           dispatch(updatePSBTEnvelops({ signedSerializedPSBT, xfp }));
           dispatch(
             healthCheckStatusUpdate([
@@ -467,6 +473,7 @@ function SignTransactionScreen() {
               fcmToken,
             });
 
+          if (!currentSigner(xfp) || broadcastAttempt.current) return;
           if (delayed) {
             showToast(errorText.transactionBeingProcessed);
             dispatch(updateDelayedTransaction(delayedTransaction));
@@ -498,6 +505,7 @@ function SignTransactionScreen() {
                 xfp,
                 isMultisig: defaultVault.isMultiSig,
               });
+          if (!currentSigner(xfp) || broadcastAttempt.current) return;
           dispatch(updatePSBTEnvelops({ signedSerializedPSBT, xfp }));
           dispatch(
             healthCheckStatusUpdate([
@@ -513,6 +521,7 @@ function SignTransactionScreen() {
             currentKey.xpriv,
             serializedPSBT
           );
+          if (!currentSigner(xfp) || broadcastAttempt.current) return;
           dispatch(updatePSBTEnvelops({ signedSerializedPSBT, xfp }));
           dispatch(
             healthCheckStatusUpdate([
@@ -532,6 +541,7 @@ function SignTransactionScreen() {
               vault: defaultVault,
               portalCVC,
             });
+            if (!currentSigner(xfp) || broadcastAttempt.current) return;
             validatePSBT(
               serializedPSBTEnvelop.serializedPSBT,
               signedSerializedPSBT,
@@ -553,10 +563,11 @@ function SignTransactionScreen() {
         }
       }
     },
-    [activeXfp, serializedPSBTEnvelops, delayedTransactions, defaultVault]
+    [activeXfp, serializedPSBTEnvelops, delayedTransactions, defaultVault, currentSigner]
   );
 
   const onFileSign = (signedSerializedPSBT: string) => {
+    if (!currentSigner(activeXfp) || broadcastAttempt.current) return;
     const currentKey = vaultKeys.filter((vaultKey) => vaultKey.xfp === activeXfp)[0];
     const signer = signerMap[getKeyUID(currentKey)];
     if (signer.type === SignerType.KEYSTONE) {
@@ -764,6 +775,8 @@ function SignTransactionScreen() {
       }
     }
   };
+
+  if (!defaultVault || !serializedPSBTEnvelops?.length || cachedTxid !== originalTx) return null;
 
   return (
     <ScreenWrapper backgroundcolor={`${colorMode}.primaryBackground`}>

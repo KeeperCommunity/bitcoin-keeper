@@ -1,5 +1,7 @@
 import React from 'react';
 import Renderer, { act } from 'react-test-renderer';
+import { useSigningDraft } from 'src/screens/SignTransaction/useSigningDraft';
+import reducer, { updatePSBTEnvelops } from 'src/store/reducers/send_and_receive';
 import { useSendRefresh } from 'src/screens/Send/useSendRefresh';
 import { sendError } from 'src/screens/Send/sendReview';
 import { TxPriority, EntityKind } from 'src/services/wallets/enums';
@@ -11,7 +13,7 @@ let mockState, mockSession, mockWallet, mockFocused;
 jest.mock('src/hooks/useToastMessage', () => () => ({ showToast: mockToast }));
 jest.mock('src/context/Localization/LocContext', () => ({
   LocalizationContext: require('react').createContext({
-    translations: { error: require('src/context/Localization/language/en.json').error },
+    translations: require('src/context/Localization/language/en.json'),
   }),
 }));
 jest.mock('@react-navigation/native', () => ({
@@ -47,7 +49,14 @@ let guard: ReturnType<typeof useSendRefresh>;
 let tree: Renderer.ReactTestRenderer;
 let props;
 function Probe() {
-  guard = useSendRefresh(props.sender, props.selected, props.priority, false, props.mode);
+  guard = useSendRefresh(
+    props.sender,
+    props.selected,
+    props.priority,
+    false,
+    props.mode,
+    props.review
+  );
   return null;
 }
 function render() {
@@ -116,6 +125,7 @@ test('ordinary send and max require the refreshed pool, selected inputs survive 
   expect(guard.check(true)).toBe(false);
   props.selected = [coin];
   render();
+  complete();
   expect(guard.check()).toBe(true);
   mockWallet = { ...sender, specs: { confirmedUTXOs: [{ ...coin, value: 12 }] } };
   expect(guard.check()).toBe(false);
@@ -211,4 +221,205 @@ test('only the current successful preparation advances once, even after a late c
   requests[1][0].onPrepared(true);
   requests[1][0].onPrepared(true);
   expect(advance).toHaveBeenCalledTimes(1);
+});
+
+test('same-size replacement cancels preparation, clearing selection never spends the whole vault', () => {
+  const other = { ...coin, vout: 1, value: 12000 };
+  mockWallet = { ...sender, specs: { confirmedUTXOs: [coin, other] } };
+  props.sender = mockWallet;
+  props.selected = [coin];
+  render();
+  complete();
+  const advance = jest.fn();
+  guard.prepare(
+    {
+      type: 'SEND_PHASE_ONE',
+      payload: { wallet: mockWallet, selectedUTXOs: [coin], recipients: [] },
+    },
+    advance
+  );
+  const first = mockDispatch.mock.calls[mockDispatch.mock.calls.length - 1][0];
+  props.selected = [other];
+  render();
+  expect(first.isCurrent()).toBe(false);
+  first.onPrepared(true);
+  expect(advance).not.toHaveBeenCalled();
+  complete();
+  expect(guard.check(true)).toBe(true);
+  props.selected = [];
+  render();
+  complete();
+  expect(guard.check(true)).toBe(false);
+});
+
+test('changing the recipient revokes approval even when the same address returns', () => {
+  props.priority = TxPriority.LOW;
+  props.review = { addresses: ['dest'], amounts: [4000] };
+  mockState.sendAndReceive.sendPhaseOne.outputs.txPrerequisites.low.outputs = [
+    { address: 'dest', value: 4000 },
+    { value: 1000 },
+  ];
+  render();
+  complete();
+  const old = guard;
+  expect(old.check()).toBe(true);
+  props.review.addresses = ['other'];
+  render();
+  expect(old.check(false, false)).toBe(false);
+  complete();
+  expect(guard.check()).toBe(false);
+  props.review.addresses = ['dest'];
+  render();
+  complete();
+  expect(old.check(false, false)).toBe(false);
+  expect(guard.check()).toBe(true);
+  props.review.amounts = [4001];
+  render();
+  expect(guard.check()).toBe(false);
+});
+
+test('amount change while a preparation is pending permits a new action without late navigation', () => {
+  props.review = { addresses: ['dest'], edit: '10' };
+  render();
+  complete();
+  const action: any = { type: 'SEND_PHASE_ONE', payload: { wallet: sender } };
+  const advance = jest.fn();
+  guard.prepare(action, advance);
+  const first = mockDispatch.mock.calls[mockDispatch.mock.calls.length - 1][0];
+  props.review.edit = '11';
+  render();
+  first.onPrepared(true);
+  expect(advance).not.toHaveBeenCalled();
+  expect(guard.submitting()).toBe(false);
+  guard.prepare(action, advance);
+  mockDispatch.mock.calls[mockDispatch.mock.calls.length - 1][0].onPrepared(true);
+  expect(advance).toHaveBeenCalledTimes(1);
+});
+
+test('slow node ages from completion, another network and a replaced signed draft revoke the result', () => {
+  props.mode = 'broadcast';
+  props.priority = TxPriority.LOW;
+  const now = jest.spyOn(Date, 'now').mockReturnValue(1000);
+  render();
+  act(() => guard.retry());
+  now.mockReturnValue(121000);
+  complete();
+  expect(guard.check()).toBe(true);
+  const old = guard;
+  mockState.settings.bitcoinNetworkType = 'MAINNET';
+  render();
+  mockState.settings.bitcoinNetworkType = 'TESTNET';
+  render();
+  expect(old.check(false, false)).toBe(false);
+  act(() => guard.retry());
+  complete();
+  mockState.sendAndReceive.sendPhaseTwo = { serializedPSBTEnvelops: ['different'] };
+  render();
+  expect(guard.check(false, false)).toBe(false);
+});
+
+test('a delayed signature can only update its own still-current envelope', () => {
+  const state = mockState.sendAndReceive;
+  state.sendPhaseTwo = {
+    cachedTxid: 'draft-a',
+    serializedPSBTEnvelops: [
+      { xfp: 'one', serializedPSBT: 'unsigned' },
+      { xfp: 'two', serializedPSBT: 'unsigned' },
+    ],
+  };
+  let accept;
+  function Signing() {
+    accept = useSigningDraft(sender.id);
+    return null;
+  }
+  act(() => {
+    tree = Renderer.create(<Signing />);
+  });
+  const old = accept;
+  const apply = (xfp, value) => {
+    if (old(xfp))
+      mockState.sendAndReceive = reducer(
+        mockState.sendAndReceive,
+        updatePSBTEnvelops({ xfp, signedSerializedPSBT: value })
+      );
+  };
+  apply('two', 'returned-2');
+  apply('one', 'returned-1');
+  apply('two', 'duplicate');
+  expect(
+    mockState.sendAndReceive.sendPhaseTwo.serializedPSBTEnvelops.map((e) => e.serializedPSBT)
+  ).toEqual(['returned-1', 'returned-2']);
+  mockState.sendAndReceive = {
+    ...state,
+    sendPhaseTwo: { ...state.sendPhaseTwo, cachedTxid: 'draft-b' },
+  };
+  expect(old('one')).toBe(false);
+  mockState.sendAndReceive = state;
+  mockState.settings.bitcoinNetworkType = 'MAINNET';
+  act(() => tree.update(<Signing />));
+  expect(old('one')).toBe(false);
+  mockState.settings.bitcoinNetworkType = 'TESTNET';
+  act(() => tree.update(<Signing />));
+  expect(old('one')).toBe(false);
+  expect(accept('one')).toBe(true);
+  mockSession++;
+  expect(accept('one')).toBe(false);
+});
+
+test('amount screen recalculates Max from the replacement coin and dispatches only that input', () => {
+  const fee = jest.fn(() => ({ fee: 200 }));
+  jest.doMock('src/services/wallets/operations', () => ({ calculateSendMaxFee: fee }));
+  jest.doMock('react-redux', () => ({ useDispatch: () => mockDispatch }));
+  jest.doMock('@gluestack-ui/themed-native-base', () => ({
+    Box: 'Box', useColorMode: () => ({ colorMode: 'light' }),
+  }));
+  jest.doMock('src/constants/responsive', () => ({ hp: Number, wp: Number }));
+  jest.doMock('src/constants/Bitcoin', () => ({ SATOSHIS_IN_BTC: 100000000 }));
+  jest.doMock('src/hooks/useBalance', () => () => ({}));
+  jest.doMock('src/hooks/useExchangeRates', () => () => ({}));
+  jest.doMock('src/store/hooks/state-selectors/useCurrencyCode', () => () => 'USD');
+  for (const name of ['KeeperText', 'Buttons', 'ScreenWrapper', 'HexagonIcon',
+    'AppNumPad/KeyPadView', 'KeeperModal', 'WalletHeader']) {
+    jest.doMock('../../src/components/' + name, () => name);
+  }
+  for (const name of ['AmountDetailsInput', 'CustomPriorityModal', 'PriorityModal']) {
+    jest.doMock('../../src/screens/Send/' + name, () => name);
+  }
+  jest.doMock('src/screens/Home/components/CurrencyInfo', () => 'CurrencyInfo');
+  for (const icon of ['delete','deleteLight','collaborative_vault_white','assisted-vault-white-icon',
+    'daily_wallet','vault_icon','toast_error','icon_arrow','icon_arrow_white','receipt','receipt-white']) {
+    jest.doMock('../../src/assets/images/' + icon + '.svg', () => 'Icon');
+  }
+  const Amount = require('src/screens/Send/AddSendAmount').default;
+  const other = { ...coin, vout: 7, value: 13000 };
+  mockWallet = { ...sender, specs: { confirmedUTXOs: [coin, other] } };
+  mockState.network = { averageTxFees: { TESTNET: { low: {feePerByte: 1} } } };
+  Object.assign(mockState.settings, { currencyKind: 'BITCOIN', satsEnabled: true });
+  const show = (input) => {
+    const screen = <Amount route={{params: { sender: mockWallet, address: 'dest',
+      selectedUTXOs: [input], internalRecipients: [], isSendMax: true }}} />;
+    act(() => { if (tree) tree.update(screen); else tree = Renderer.create(screen); });
+  };
+  const resolve = (input) => {
+    const calls = mockDispatch.mock.calls;
+    const { wallets, requestId, options } = calls[calls.length - 1][0].payload;
+    acquireWalletRefresh('a', 'TESTNET', wallets, options, mockSession).complete(true);
+    mockState.wallet.refreshRequests[requestId] = 'success';
+    show(input);
+  };
+  const button = () => tree.root.findByType('Buttons' as any).props;
+  show(coin);
+  expect(fee).not.toHaveBeenCalled();
+  resolve(coin);
+  const old = button().primaryCallback;
+  expect(tree.root.findByType('AmountDetailsInput' as any).props.amount).toBe('5200');
+  show(other);
+  expect(button().primaryDisable).toBe(true);
+  resolve(other);
+  expect(tree.root.findByType('AmountDetailsInput' as any).props.amount).toBe('12800');
+  act(() => { old(); button().primaryCallback(); button().primaryCallback(); });
+  const sends = mockDispatch.mock.calls.filter(([a]) => a.type === 'SEND_PHASE_ONE');
+  expect(sends).toHaveLength(1);
+  expect(sends[0][0].payload.selectedUTXOs).toEqual([other]);
+  expect(sends[0][0].payload.recipients[0].amount).toBe(12800);
 });

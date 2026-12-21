@@ -29,6 +29,8 @@ import nfcManager, { NfcTech } from 'react-native-nfc-manager';
 import { LocalizationContext } from 'src/context/Localization/LocContext';
 import { validatePSBT } from 'src/utils/utilities';
 
+import { useSigningDraft } from './useSigningDraft';
+
 function Card({ title, message, buttonText, buttonCallBack }) {
   const { colorMode } = useColorMode();
   return (
@@ -91,9 +93,10 @@ function SignWithColdCard({ route }: { route }) {
     };
 
   const { activeVault } = useVault({ vaultId });
+  const currentSigner = useSigningDraft(vaultId);
   const { signer } = useSignerFromKey(vaultKey);
   const { showToast } = useToastMessage();
-  const isNotColdcard = signer.type != SignerType.COLDCARD;
+  const isNotColdcard = signer?.type != SignerType.COLDCARD;
 
   const [externalKeyNfc, setExternalKeyNfc] = React.useState(false);
   const { session } = Platform.OS === 'android' ? useContext(HCESessionContext) : {};
@@ -120,6 +123,7 @@ function SignWithColdCard({ route }: { route }) {
             showToast(errorText.scanValidPsbt, <ToastErrorIcon />);
             return;
           }
+          if (!isRemoteKey && !currentSigner(vaultKey.xfp)) return;
           validatePSBT(serializedPSBTEnvelop.serializedPSBT, data, signer, errorText);
           dispatch(updatePSBTEnvelops({ signedSerializedPSBT: data, xfp: vaultKey.xfp }));
           navigation.goBack();
@@ -183,7 +187,7 @@ function SignWithColdCard({ route }: { route }) {
   const isIos = Platform.OS === 'ios';
 
   const { registered = false } =
-    vaultKey.registeredVaults?.find((info) => info.vaultId === activeVault.id) || {};
+    vaultKey.registeredVaults?.find((info) => info.vaultId === activeVault?.id) || {};
   const dispatch = useDispatch();
 
   const receiveFromColdCard = async () =>
@@ -191,9 +195,11 @@ function SignWithColdCard({ route }: { route }) {
       try {
         if (!isMultisig) {
           const { txn } = await receiveTxHexFromColdCard();
+          if (!isRemoteKey && !currentSigner(vaultKey.xfp)) return;
           dispatch(updatePSBTEnvelops({ xfp: vaultKey.xfp, txHex: txn }));
         } else {
           const { psbt } = await receivePSBTFromColdCard();
+          if (!isRemoteKey && !currentSigner(vaultKey.xfp)) return;
           validatePSBT(serializedPSBTEnvelop.serializedPSBT, psbt, signer, errorText);
           if (isRemoteKey) {
             dispatch(
@@ -252,6 +258,7 @@ function SignWithColdCard({ route }: { route }) {
       }
       const records = await NFC.read([NfcTech.Ndef]);
       try {
+        if (!isRemoteKey && !currentSigner(vaultKey.xfp)) return;
         const signedPsbt = records[0].data;
         dispatch(updatePSBTEnvelops({ signedSerializedPSBT: signedPsbt, xfp: vaultKey.xfp }));
         navigation.goBack();
@@ -269,6 +276,7 @@ function SignWithColdCard({ route }: { route }) {
   };
 
   const { colorMode } = useColorMode();
+  if (!signer || (!isRemoteKey && !activeVault)) return null;
   return (
     <ScreenWrapper backgroundcolor={`${colorMode}.primaryBackground`}>
       <VStack justifyContent="space-between" flex={1}>

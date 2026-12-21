@@ -7,10 +7,36 @@ export const reviewPriority = (cached: boolean, saved?: TxPriority, initial?: Tx
 
 export const showPrioritySelector = (donation: boolean) => !donation;
 
-export const reviewInputs = (draft: SendAndReceiveState, priority: TxPriority) =>
+const prerequisites = (draft: SendAndReceiveState, priority: TxPriority) =>
   priority === TxPriority.CUSTOM
-    ? draft.customPrioritySendPhaseOne.outputs?.customTxPrerequisites?.[priority]?.inputs
-    : draft.sendPhaseOne.outputs?.txPrerequisites?.[priority]?.inputs;
+    ? draft.customPrioritySendPhaseOne.outputs?.customTxPrerequisites?.[priority]
+    : draft.sendPhaseOne.outputs?.txPrerequisites?.[priority];
+
+export const reviewInputs = (draft: SendAndReceiveState, priority: TxPriority) =>
+  prerequisites(draft, priority)?.inputs;
+
+export type SendReview = { addresses: string[]; amounts?: number[]; edit?: unknown };
+
+export function matchesReview(
+  draft: SendAndReceiveState,
+  priority: TxPriority,
+  review: SendReview
+) {
+  // Coin selection leaves change unaddressed until generateChange runs.
+  const outputs = prerequisites(draft, priority)?.outputs?.filter((output) => output.address);
+  return (
+    !!outputs?.length &&
+    outputs.length === review.addresses?.length &&
+    outputs.length === review.amounts?.length &&
+    outputs.every(
+      (output, index) =>
+        output.address === review.addresses[index] && output.value === review.amounts[index]
+    )
+  );
+}
+
+export const selectionKey = (selected?: UTXO[]) =>
+  JSON.stringify(selected?.map((coin) => [coin.txId, coin.vout, coin.value, coin.address]) || []);
 
 export const sendError = (message: string, fallback: string) =>
   /SEND_REFRESH_REQUIRED|can(?:not| not|'t) finalize input|missing[- ]inputs?|inputs?-missingorspent|missing utxo|input not found/i.test(

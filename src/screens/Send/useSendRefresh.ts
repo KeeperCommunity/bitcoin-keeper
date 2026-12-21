@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useIsFocused, useNavigation } from '@react-navigation/native';
 import { LocalizationContext } from 'src/context/Localization/LocContext';
 import useToastMessage from 'src/hooks/useToastMessage';
@@ -15,7 +15,14 @@ import type { SendPhaseOneAction } from 'src/store/sagaActions/send_and_receive'
 import { refreshWallets } from 'src/store/sagaActions/wallets';
 import { hasSendCheck } from 'src/store/sagas/walletRefreshCoordinator';
 import { store } from 'src/store/store';
-import { reviewInputs, sendError, validInputs } from './sendReview';
+import {
+  matchesReview,
+  reviewInputs,
+  selectionKey,
+  SendReview,
+  sendError,
+  validInputs,
+} from './sendReview';
 
 let sequence = 0;
 
@@ -24,7 +31,8 @@ export function useSendRefresh(
   selected?: UTXO[],
   priority?: TxPriority,
   donation = false,
-  mode: 'entry' | 'new' | 'cached' | 'broadcast' = 'new'
+  mode: 'entry' | 'new' | 'cached' | 'broadcast' = 'new',
+  review: SendReview = undefined
 ) {
   const { showToast } = useToastMessage();
   const {
@@ -47,7 +55,24 @@ export function useSendRefresh(
   const originalPhase = useRef(draft?.sendPhaseOne);
   const scope = useRef(null);
   const identity = JSON.stringify([sender?.id, sender?.entityKind, sender?.networkType, mode]);
-  scope.current = identity;
+  const selection = selectionKey(selected);
+  const selectionRequired = useRef(false);
+  const recipients = JSON.stringify(review?.addresses);
+  const details = JSON.stringify([priority, donation, review?.amounts, review?.edit]);
+  // A -> B -> A must not restore a callback from the first visit to A.
+  const revision = useMemo(
+    () => ({}),
+    [identity, selection, recipients, details, network, focused, session, appId]
+  );
+  const latest = useRef(revision);
+  useLayoutEffect(() => {
+    scope.current = identity;
+    latest.current = revision;
+    if (selected?.length) selectionRequired.current = true;
+    return () => {
+      latest.current = null;
+    };
+  }, [revision]);
   const sameOwner = () => {
     const state = store.getState();
     try {
@@ -66,7 +91,12 @@ export function useSendRefresh(
     }
   };
 
-  const inScope = () => sameOwner() && navigation.isFocused();
+  const inScope = () =>
+    latest.current === revision &&
+    sameOwner() &&
+    navigation.isFocused() &&
+    selectionKey(selected) === selection &&
+    JSON.stringify(review?.addresses) === recipients;
   function start() {
     if (!inScope()) return;
     if (active.current) {
@@ -88,10 +118,11 @@ export function useSendRefresh(
       if (active.current) store.dispatch(clearRefreshRequest(active.current));
       active.current = null;
     };
-  }, [focused, sender?.id, sender?.entityKind, sender?.networkType, appId, network, session, mode]);
+  }, [focused, identity, selection, recipients, appId, network, session]);
 
   const ownsAttempt = () => {
     if (!inScope() || active.current !== attempt) return false;
+    if (mode === 'entry' && selectionRequired.current && !selected?.length) return false;
     const state = store.getState();
     if (
       priority &&
@@ -125,13 +156,26 @@ export function useSendRefresh(
     return () => clearTimeout(timer);
   }, [attempt, status]);
 
-  const ready = focused && !syncing && status === 'success' && current();
+  const ready =
+    focused &&
+    !syncing &&
+    status === 'success' &&
+    !!sender &&
+    network === sender.networkType &&
+    hasSendCheck(appId, sender, attempt, session);
   function check(max = false, notify = true) {
     if (!current()) {
       if (notify && inScope() && active.current === attempt) {
         if (!pending) start();
         showToast(max ? error.sendMaxSyncPending : error.sendSyncPending);
       }
+      return false;
+    }
+    if (
+      (selectionRequired.current && !selected?.length) ||
+      (priority && review && !matchesReview(draft, priority, review))
+    ) {
+      if (notify) showToast(error.sendInputsChanged);
       return false;
     }
     if (mode === 'cached') return true;
@@ -158,18 +202,25 @@ export function useSendRefresh(
   useEffect(() => {
     if (!focused || !attempt || !ownsAttempt()) return;
     if (status === 'failure') showToast(error.sendSyncRetry);
-    if (status === 'success' && mode === 'broadcast' && check())
+    if (status === 'success' && mode === 'broadcast' && current() && check())
       showToast(error.sendBroadcastReady);
   }, [attempt, status]);
 
   // Only the initiating screen may advance. The global phase-one result also
   // changes for donations, swaps and other mounted send screens.
-  const preparing = useRef<string>(null);
-  const submitting = () => !!attempt && preparing.current === attempt;
+  const preparing = useRef<{ attempt: string; revision: object }>(null);
+  const submitting = () =>
+    preparing.current?.attempt === attempt && preparing.current?.revision === revision;
   function prepare(action: SendPhaseOneAction, advance: () => void) {
     const { wallet } = action.payload;
-    if (wallet !== sender || submitting() || !check()) return;
-    preparing.current = attempt;
+    if (
+      wallet !== sender ||
+      selectionKey(action.payload.selectedUTXOs) !== selection ||
+      submitting() ||
+      !check()
+    )
+      return;
+    preparing.current = { attempt, revision };
     let finished = false;
     store.dispatch({
       ...action,
@@ -204,6 +255,8 @@ export function useSendRefresh(
   }
 
   return {
+    revision,
+    selection,
     prepare,
     submitting,
     sameOwner,

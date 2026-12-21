@@ -31,6 +31,8 @@ import WalletUtilities from 'src/services/wallets/operations/utils';
 import useToastMessage from 'src/hooks/useToastMessage';
 import ToastErrorIcon from 'src/assets/images/toast_error.svg';
 import { hp } from 'src/constants/responsive';
+import { useSigningDraft } from './useSigningDraft';
+
 const { width } = Dimensions.get('window');
 
 function SignWithQR() {
@@ -64,18 +66,22 @@ function SignWithQR() {
 
   const { bitcoinNetworkType } = useAppSelector((state) => state.settings);
 
+  const currentSigner = useSigningDraft(vaultId);
   const serializedPSBTEnvelop = isRemoteKey
     ? serializedPSBTEnvelopFromProps
-    : serializedPSBTEnvelops.filter((envelop) => vaultKey.xfp === envelop.xfp)[0];
-  const { serializedPSBT } = serializedPSBTEnvelop;
+    : serializedPSBTEnvelops?.find((envelop) => vaultKey.xfp === envelop.xfp);
+  const { serializedPSBT } = serializedPSBTEnvelop || {};
   const { activeVault } = useVault({ vaultId });
-  const isSingleSig = isRemoteKey ? !isMultisig : !activeVault.isMultiSig;
+  const isSingleSig = isRemoteKey ? !isMultisig : !activeVault?.isMultiSig;
   const { signer } = isRemoteKey
     ? { signer: signerMap[getKeyUID(vaultKey)] }
     : useSignerFromKey(vaultKey);
   const { showToast } = useToastMessage();
 
+  if (!isRemoteKey && (!activeVault || !serializedPSBT || !signer)) return null;
+
   const signTransaction = (signedSerializedPSBT) => {
+    if (!isRemoteKey && !currentSigner(vaultKey.xfp)) return;
     try {
       if (!isHexadecimal(signedSerializedPSBT)) {
         Psbt.fromBase64(signedSerializedPSBT); // will throw if not a psbt
