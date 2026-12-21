@@ -19,7 +19,11 @@ jest.mock('src/services/electrum/client', () => ({
   ELECTRUM_CLIENT: { isClientConnected: true },
 }));
 jest.mock('src/services/wallets/operations', () => ({
-  transferST3: (...args) => mockTransfer(...args),
+  transferST3: (...args) => {
+    const beforeBroadcast = args[7];
+    beforeBroadcast();
+    return mockTransfer(...args);
+  },
 }));
 jest.mock('src/store/sagas/network', () => ({ connectToNodeWorker: () => mockConnect() }));
 jest.mock('src/store/sagas/utxos', () => ({ transactionLabelsWorker: () => mockLabels() }));
@@ -119,6 +123,24 @@ test('blur before submission releases only the old connection, even after a retr
   expect(screen.busy).toBe(false);
   expect(screen.unknown).toBe(true);
   expect(screen.claim()).toBeNull();
+});
+
+test('an abandoned claim cannot mark a newer attempt as submitted', () => {
+  let old: ReturnType<typeof screen.claim>;
+  act(() => {
+    old = screen.claim();
+  });
+  focus(false);
+  focus(true);
+  let retry: ReturnType<typeof screen.claim>;
+  act(() => {
+    retry = screen.claim();
+  });
+  expect(() => old.onSubmitting()).toThrow('SEND_REFRESH_REQUIRED');
+  act(() => old.onSettled());
+  expect(retry.canSubmit()).toBe(true);
+  act(() => retry.onSettled());
+  expect(screen.locked()).toBe(false);
 });
 
 test('a failed last check and a cancelled connection allow a fresh claim', () => {

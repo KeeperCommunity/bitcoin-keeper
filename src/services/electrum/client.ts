@@ -671,10 +671,11 @@ export default class ElectrumClient {
     return Math.round((feePerKB / 1024) * 1e8); // feePerByte(sats)
   }
 
-  public static async broadcast(txHex: string) {
+  public static async broadcast(txHex: string, beforeBroadcast?: () => void) {
     ElectrumClient.checkConnection();
     const generation = connectionGeneration;
     const client = ELECTRUM_CLIENT.electrumClient;
+    beforeBroadcast?.();
     const txid = await client.blockchainTransaction_broadcast(txHex);
     ElectrumClient.assertConnectionGeneration(generation);
     return txid;

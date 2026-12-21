@@ -442,7 +442,7 @@ describe('Use Coin lifetime', () => {
     act(() => picker.toggle(outpoint(restricted)));
     act(() => picker.resolveWarning(true));
     mockWallet = { ...sender, specs: { confirmedUTXOs: coins } };
-    props = { sender: mockWallet, selected: picker.selectedUTXOs };
+    fixtureProps = { sender: mockWallet, selected: picker.selectedUTXOs };
     act(() => { expect(picker.finishSelection()).toBe(true); });
     render();
   }
@@ -461,25 +461,25 @@ describe('Use Coin lifetime', () => {
     complete();
     expect(guard.check(true)).toBe(true);
     const advance = jest.fn();
-    const payload = { wallet: mockWallet, selectedUTXOs: props.selected, recipients: [] };
+    const payload = { wallet: mockWallet, selectedUTXOs: fixtureProps.selected, recipients: [] };
     guard.prepare({ type: 'SEND_PHASE_ONE', payload }, advance);
     const request = mockDispatch.mock.lastCall[0];
     expect(request.isCurrent()).toBe(true);
-    const tx = { inputs: props.selected.map((c) => ({ ...c })), outputs: [{ address: 'dest', value: 123 }] };
+    const tx = { inputs: fixtureProps.selected.map((c) => ({ ...c })), outputs: [{ address: 'dest', value: 123 }] };
     const draft = mockState.sendAndReceive;
     draft.sendPhaseOne = { outputs: { txPrerequisites: { low: tx } } };
     request.onPrepared(true);
     expect(advance).toHaveBeenCalledTimes(1);
     expect(guard.check(false, false)).toBe(false);
-    props.priority = TxPriority.LOW;
-    props.review = { addresses: ['dest'], amounts: [123] };
+    fixtureProps.priority = TxPriority.LOW;
+    fixtureProps.review = { addresses: ['dest'], amounts: [123] };
     pushScreen();
     complete();
     expect(guard.check()).toBe(true);
     draft.sendPhaseTwo = { cachedTxid: 'fixture-draft' };
     render();
     expect(guard.bindSigningDraft()).toBe(true);
-    props.mode = 'broadcast';
+    fixtureProps.mode = 'broadcast';
     pushScreen();
     act(() => guard.retry());
     complete();
@@ -506,11 +506,11 @@ describe('Use Coin lifetime', () => {
     mockWallet = { ...sender, specs: { confirmedUTXOs: coins } };
     const draft = mockState.sendAndReceive;
     draft.sendPhaseOne.outputs.txPrerequisites.low.inputs = [restricted];
-    props = { sender: mockWallet, selected: [{ ...restricted }], mode: 'cached', priority: TxPriority.LOW };
+    fixtureProps = { sender: mockWallet, selected: [{ ...restricted }], mode: 'cached', priority: TxPriority.LOW };
     render();
     expect(guard.check()).toBe(true);
     expect(mockDispatch).not.toHaveBeenCalled();
-    props.mode = 'broadcast';
+    fixtureProps.mode = 'broadcast';
     pushScreen();
     act(() => guard.retry());
     complete();
@@ -523,12 +523,12 @@ describe('Use Coin lifetime', () => {
     complete();
     const advance = jest.fn();
     guard.prepare({ type: 'SEND_PHASE_ONE', payload: {
-      wallet: mockWallet, selectedUTXOs: props.selected, recipients: [],
+      wallet: mockWallet, selectedUTXOs: fixtureProps.selected, recipients: [],
     } }, advance);
     const request = mockDispatch.mock.lastCall[0];
     mockWallet = { ...sender, specs: { confirmedUTXOs: [{ ...restricted, dustReason: 'adjacent' }] } };
     expect(request.isCurrent()).toBe(false);
-    mockWallet = props.sender;
+    mockWallet = fixtureProps.sender;
     request.onPrepared(true);
     expect(advance).not.toHaveBeenCalled();
   });

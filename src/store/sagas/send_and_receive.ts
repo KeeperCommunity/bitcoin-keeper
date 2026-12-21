@@ -293,7 +293,6 @@ function* sendPhaseThreeWorker({
       }
     }
 
-    onSubmitting?.();
     const { txid, finalOutputs, inputs } = yield call(
       WalletOperations.transferST3,
       wallet,
@@ -302,7 +301,14 @@ function* sendPhaseThreeWorker({
       txnPriority,
       customTxPrerequisites,
       txHex,
-      miniscriptTxElements
+      miniscriptTxElements,
+      () => {
+        // Finalization and connection checks can fail without submitting anything.
+        if ((isCurrent && !isCurrent()) || (canSubmit && !canSubmit())) {
+          throw new Error('SEND_REFRESH_REQUIRED');
+        }
+        onSubmitting?.();
+      }
     );
 
     if (isCurrent && !isCurrent()) return;

@@ -9,7 +9,7 @@ type Broadcast = {
 };
 
 // Keep only draft identifiers and outcomes, including across screen remounts.
-// A dropped connection after entering transferST3 cannot prove non-submission.
+// A dropped connection after starting the broadcast RPC cannot prove non-submission.
 const broadcasts = new Map<string, Broadcast>();
 const listeners = new Set<() => void>();
 function subscribe(listener: () => void) {
@@ -76,6 +76,9 @@ export function useBroadcast(
       isCurrent,
       canSubmit: () => broadcasts.get(key) === connecting && refresh.check(false, false),
       onSubmitting: () => {
+        if (broadcasts.get(key) !== connecting || !isCurrent()) {
+          throw new Error('SEND_REFRESH_REQUIRED');
+        }
         pending.current = null;
         publish(key, submitting);
       },

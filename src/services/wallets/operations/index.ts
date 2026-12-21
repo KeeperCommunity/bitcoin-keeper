@@ -2051,9 +2051,10 @@ export default class WalletOperations {
   static broadcastTransaction = async (
     wallet: Wallet | Vault | null,
     txHex: string,
-    inputs: InputUTXOs[]
+    inputs: InputUTXOs[],
+    beforeBroadcast?: () => void
   ) => {
-    const txid = await ElectrumClient.broadcast(txHex);
+    const txid = await ElectrumClient.broadcast(txHex, beforeBroadcast);
 
     if (!txid) throw new Error('Failed to broadcast transaction, txid missing');
     if (txid.includes('sendrawtransaction RPC error')) {
@@ -2254,7 +2255,8 @@ export default class WalletOperations {
     miniscriptTxElements?: {
       selectedPhase: number;
       selectedPaths: number[];
-    }
+    },
+    beforeBroadcast?: () => void
   ): Promise<{
     txid: string;
     finalOutputs: bitcoinJS.TxOutput[];
@@ -2364,7 +2366,7 @@ export default class WalletOperations {
       txHex = tx.extractTransaction().toHex();
     }
 
-    const txid = await this.broadcastTransaction(wallet, txHex, inputs);
+    const txid = await this.broadcastTransaction(wallet, txHex, inputs, beforeBroadcast);
     return {
       txid,
       finalOutputs,
