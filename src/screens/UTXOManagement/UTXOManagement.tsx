@@ -73,13 +73,29 @@ function Footer({
   const { translations } = useContext(LocalizationContext);
   const { common } = translations;
 
-  // Path selection may finish asynchronously, after a refresh or a wallet switch.
-  const choosingPath = useRef(false);
+  // The selector delays callbacks. Keep the same attempt across height updates,
+  // but never let a canceled sheet complete a later selection.
+  const scope = JSON.stringify([
+    wallet.id,
+    wallet.networkType,
+    wallet.type,
+    selectedUTXOs.map(({ txId, vout, value, address }) => [txId, vout, value, address]),
+  ]);
+  const [path, setPath] = useState({ scope: '', key: 0 });
+  const activePath = useRef<typeof path>(null);
+  if (path.scope && path.scope !== scope) {
+    // Discard any child modal state or pending phase transition.
+    setPath({ scope: '', key: path.key + 1 });
+  }
+  const finishPath = () => {
+    if (!path.scope || activePath.current !== path) return false;
+    activePath.current = null;
+    setPath({ scope: '', key: path.key });
+    return true;
+  };
   const send = useRef<(satisfier?: unknown) => void>(null);
   useLayoutEffect(() => {
-    if (!selectedUTXOs.length) {
-      choosingPath.current = false;
-    } else {
+    if (selectedUTXOs.length) {
       send.current = (satisfier) => {
         send.current = null;
         setEnableSelection(false);
@@ -97,6 +113,19 @@ function Footer({
     };
   }, [navigation, wallet, selectedUTXOs, setEnableSelection]);
 
+  // Open only after the selector has received this attempt's callbacks.
+  useLayoutEffect(() => {
+    activePath.current = path;
+    if (path.scope) {
+      miniscriptPathSelectorRef.current?.selectVaultSpendingPaths()?.catch((err) => {
+        if (finishPath()) showToast(err?.message || err);
+      });
+    }
+    return () => {
+      activePath.current = null;
+    };
+  }, [path, enableSelection]);
+
   return enableSelection ? (
     <>
       <FinalizeFooter
@@ -104,8 +133,9 @@ function Footer({
         secondaryText={common.cancel}
         footerCallback={() => {
           if (wallet.entityKind === EntityKind.VAULT && wallet.type === VaultType.MINISCRIPT) {
-            choosingPath.current = true;
-            miniscriptPathSelectorRef.current?.selectVaultSpendingPaths();
+            if (send.current && activePath.current === path && !path.scope) {
+              setPath({ scope, key: path.key });
+            }
           } else {
             send.current?.();
           }
@@ -113,18 +143,16 @@ function Footer({
         selectedUTXOs={selectedUTXOs}
       />
       <MiniscriptPathSelector
+        key={path.key}
         ref={miniscriptPathSelectorRef}
         vault={wallet as Vault}
         onPathSelected={(satisfier) => {
-          if (choosingPath.current) send.current?.(satisfier);
+          if (finishPath()) send.current?.(satisfier);
         }}
         onError={(err) => {
-          choosingPath.current = false;
-          showToast(err);
+          if (activePath.current === path && (!path.scope || finishPath())) showToast(err);
         }}
-        onCancel={() => {
-          choosingPath.current = false;
-        }}
+        onCancel={finishPath}
       />
     </>
   ) : (

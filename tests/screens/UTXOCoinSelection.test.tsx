@@ -265,3 +265,53 @@ test('Miniscript cancel keeps selection and a later path uses current inputs', (
     miniscriptSelectedSatisfier: 'fixture',
   });
 });
+
+const openPath = () => {
+  press('btn_primaryText');
+  return screen.root.findByType(MiniscriptPathSelector).props;
+};
+
+test.each([false, true])('reopening a canceled path isolates old callbacks (swap=%s)', (swap) => {
+  refresh([a, b], [], 'vault', true);
+  press('btn_Select');
+  tap(0);
+  const first = openPath();
+  act(() => first.onCancel());
+  if (swap) tap(0, 1);
+  const second = openPath();
+  act(() => first.onPathSelected('late'));
+  expect(mockNavigate).not.toHaveBeenCalled();
+  act(() => {
+    first.onCancel();
+    first.onError('late');
+  });
+  refresh([{ ...a, height: 95 }, { ...b, height: 95 }], [], 'vault', true);
+  act(() => {
+    second.onPathSelected('current');
+    second.onPathSelected('duplicate');
+  });
+  expect(mockNavigate).toHaveBeenCalledTimes(1);
+  expect(sent()).toMatchObject({
+    selectedUTXOs: [{ ...(swap ? b : a), height: 95 }],
+    miniscriptSelectedSatisfier: 'current',
+  });
+});
+
+test('path callbacks expire on a same-count swap, wallet replacement and unmount', () => {
+  refresh([a, b], [], 'vault', true);
+  press('btn_Select');
+  tap(0);
+  const first = openPath();
+  tap(0, 1);
+  act(() => first.onPathSelected('old coin'));
+  expect(mockNavigate).not.toHaveBeenCalled();
+  const second = openPath();
+  refresh([b], [], 'other', true);
+  press('btn_Select');
+  tap(0);
+  const third = openPath();
+  act(() => second.onPathSelected('old wallet'));
+  act(() => screen.unmount());
+  act(() => third.onPathSelected('unmounted'));
+  expect(mockNavigate).not.toHaveBeenCalled();
+});
