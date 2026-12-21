@@ -182,6 +182,13 @@ export interface SigningPayload {
 }
 
 export interface SerializedPSBTEnvelop {
+  review?: Readonly<{
+    unsignedHex: string;
+    changeAddress?: string;
+    cachedTxid: string;
+    vaultId: string;
+    network: NetworkType;
+  }>;
   mfp: string;
   xfp: string;
   signerType: SignerType;

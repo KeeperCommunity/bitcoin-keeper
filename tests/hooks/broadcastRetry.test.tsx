@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, create, ReactTestRenderer } from 'react-test-renderer';
 import { END, runSaga, stdChannel } from 'redux-saga';
+import { unsignedHex } from 'src/services/wallets/operations/signerReceipt';
 import { networks, Psbt, Transaction } from 'bitcoinjs-lib';
 import { useBroadcast } from 'src/screens/SignTransaction/useBroadcast';
 import { ELECTRUM_CLIENT } from 'src/services/electrum/client';
@@ -33,9 +34,11 @@ jest.mock('src/store/reducers/bhr', () => ({}));
 jest.mock('axios', () => ({}));
 
 const script = Buffer.concat([Buffer.from([0, 20]), Buffer.alloc(20, 1)]);
-const tx = new Transaction();
-tx.addInput(Buffer.alloc(32, 2), 0);
-tx.addOutput(script, 4000);
+const psbt = new Psbt({ network: networks.testnet })
+  .addInput({ hash: Buffer.alloc(32, 2), index: 0, witnessUtxo: { script, value: 5000 } })
+  .addOutput({ script, value: 4000 });
+const tx = Transaction.fromHex(unsignedHex(psbt));
+tx.setWitness(0, [Buffer.from([1])]);
 const rpc = jest.fn();
 const abort = jest.fn();
 const dispatch = jest.fn();
@@ -78,6 +81,7 @@ async function attempt() {
     const task = runSaga({ getState: () => mockState, dispatch, channel }, sendPhaseThreeWatcher);
     const wallet = {
       id: 'vault',
+      networkType: 'TESTNET',
       entityKind: EntityKind.VAULT,
       scheme: {},
       specs: { addresses: { internal: {} }, confirmedUTXOs: [], unconfirmedUTXOs: [] },
@@ -104,7 +108,18 @@ beforeEach(() => {
       customPrioritySendPhaseOne: { outputs: {} },
       sendPhaseTwo: {
         cachedTxid: `retry-${sequence}`,
-        serializedPSBTEnvelops: [{ txHex: tx.toHex() }],
+        serializedPSBTEnvelops: [
+          {
+            serializedPSBT: psbt.toBase64(),
+            txHex: tx.toHex(),
+            review: {
+              unsignedHex: unsignedHex(psbt),
+              cachedTxid: `retry-${sequence}`,
+              vaultId: 'vault',
+              network: 'TESTNET',
+            },
+          },
+        ],
       },
     },
   };
@@ -117,12 +132,7 @@ beforeEach(() => {
 afterEach(() => act(() => tree.unmount()));
 
 test('an incomplete PSBT fails locally and remains retryable across remount', async () => {
-  const psbt = new Psbt({ network: networks.testnet })
-    .addInput({ hash: Buffer.alloc(32, 2), index: 0, witnessUtxo: { script, value: 5000 } })
-    .addOutput({ script, value: 4000 });
-  mockState.sendAndReceive.sendPhaseTwo.serializedPSBTEnvelops = [
-    { serializedPSBT: psbt.toBase64() },
-  ];
+  delete mockState.sendAndReceive.sendPhaseTwo.serializedPSBTEnvelops[0].txHex;
   await attempt();
   expect(dispatch.mock.calls[0][0].payload).toEqual({
     successful: false,
@@ -170,4 +180,24 @@ test('a lost RPC response keeps the draft locked across remount', async () => {
   mount();
   expect(screen.unknown).toBe(true);
   expect(screen.claim()).toBeNull();
+});
+
+test('a substituted payment fails before submission and a matching retry reaches RPC once', async () => {
+  const [envelope] = mockState.sendAndReceive.sendPhaseTwo.serializedPSBTEnvelops;
+  const wrong = Transaction.fromHex(tx.toHex());
+  wrong.outs[0].value -= 500;
+  wrong.outs[0].script = Buffer.concat([Buffer.from([0, 20]), Buffer.alloc(20, 3)]);
+  envelope.txHex = wrong.toHex();
+  await attempt();
+  expect(rpc).not.toHaveBeenCalled();
+  expect(check).toHaveBeenCalledTimes(1);
+  expect(screen.unknown).toBe(false);
+  expect(screen.locked()).toBe(false);
+  expect(abort).toHaveBeenCalledTimes(1);
+  envelope.txHex = tx.toHex();
+  rpc.mockResolvedValueOnce(tx.getId());
+  await attempt();
+  expect(rpc).toHaveBeenCalledTimes(1);
+  expect(rpc).toHaveBeenCalledWith(tx.toHex());
+  expect(screen.txid).toBe(tx.getId());
 });

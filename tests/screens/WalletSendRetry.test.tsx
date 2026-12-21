@@ -349,3 +349,23 @@ test('failed connection and focus loss before handoff both allow a deliberate re
   await settle();
   expect(broadcast).toHaveBeenCalledTimes(1);
 });
+
+test('unbound cached drafts stay saved and direct the user to prepare a fresh payment', () => {
+  act(() => tree.unmount());
+  tree = undefined;
+  const draft = mockState.sendAndReceive;
+  draft.sendPhaseTwo = {
+    cachedTxid: 'older',
+    cachedTxPriority: 'low',
+    serializedPSBTEnvelops: [{ serializedPSBT: 'legacy' }],
+  };
+  const snapshot = { state: draft, routeParams: route.params };
+  mockState.cachedTxn.snapshots.older = snapshot;
+  render();
+  approve();
+  expect(mockToast).toHaveBeenCalledWith(en.error.sendReviewRequired, expect.anything());
+  expect(mockState.cachedTxn.snapshots.older).toBe(snapshot);
+  expect(mockState.sendAndReceive.sendPhaseTwo).toBe(draft.sendPhaseTwo);
+  expect(mockHeight).not.toHaveBeenCalled();
+  expect(broadcast).not.toHaveBeenCalled();
+});

@@ -16,7 +16,8 @@ import { refillMobileKey } from 'src/store/sagaActions/vaults';
 import ToastErrorIcon from 'src/assets/images/toast_error.svg';
 import ShareGreen from 'src/assets/images/share-arrow-green.svg';
 import ShareWhite from 'src/assets/images/share-arrow-white.svg';
-import { sendPhaseThreeReset, updatePSBTEnvelops } from 'src/store/reducers/send_and_receive';
+import { sendPhaseThreeReset } from 'src/store/reducers/send_and_receive';
+import { checkedSignerUpdate, matchesConfirmation } from 'src/screens/SignTransaction/signerReceipt';
 import { useAppSelector } from 'src/store/hooks';
 import { useDispatch } from 'react-redux';
 import useNfcModal from 'src/hooks/useNfcModal';
@@ -261,12 +262,14 @@ function SignTransactionScreen() {
 
       if (delayedTx && delayedTx.signedPSBT) {
         // has a delayed transaction which is already signed by the server key
-        dispatch(
-          updatePSBTEnvelops({
-            signedSerializedPSBT: delayedTx.signedPSBT,
-            xfp: serverKey.xfp,
-          })
-        );
+        try {
+          dispatch(
+            checkedSignerUpdate({ signedSerializedPSBT: delayedTx.signedPSBT, xfp: serverKey.xfp })
+          );
+        } catch {
+          showToast(errorText.psbtNotMatch);
+          return;
+        }
         dispatch(
           healthCheckStatusUpdate([
             {
@@ -364,7 +367,7 @@ function SignTransactionScreen() {
               errorText
             );
             dispatch(
-              updatePSBTEnvelops({ signedSerializedPSBT, xfp, signingPayload: signedPayload })
+              checkedSignerUpdate({ signedSerializedPSBT, xfp, signingPayload: signedPayload })
             );
             dispatch(
               healthCheckStatusUpdate([
@@ -401,7 +404,7 @@ function SignTransactionScreen() {
               errorText
             );
             dispatch(
-              updatePSBTEnvelops({ signedSerializedPSBT, xfp, signingPayload: signedPayload })
+              checkedSignerUpdate({ signedSerializedPSBT, xfp, signingPayload: signedPayload })
             );
             dispatch(
               healthCheckStatusUpdate([
@@ -431,7 +434,7 @@ function SignTransactionScreen() {
             xfp,
           });
           if (!currentSigner(xfp) || broadcast.locked()) return;
-          dispatch(updatePSBTEnvelops({ signedSerializedPSBT, xfp }));
+          dispatch(checkedSignerUpdate({ signedSerializedPSBT, xfp }));
           dispatch(
             healthCheckStatusUpdate([
               {
@@ -458,7 +461,7 @@ function SignTransactionScreen() {
             showToast(errorText.transactionBeingProcessed);
             dispatch(updateDelayedTransaction(delayedTransaction));
           } else if (signedSerializedPSBT) {
-            dispatch(updatePSBTEnvelops({ signedSerializedPSBT, xfp }));
+            dispatch(checkedSignerUpdate({ signedSerializedPSBT, xfp }));
             dispatch(
               healthCheckStatusUpdate([
                 {
@@ -486,7 +489,7 @@ function SignTransactionScreen() {
                 isMultisig: defaultVault.isMultiSig,
               });
           if (!currentSigner(xfp) || broadcast.locked()) return;
-          dispatch(updatePSBTEnvelops({ signedSerializedPSBT, xfp }));
+          dispatch(checkedSignerUpdate({ signedSerializedPSBT, xfp }));
           dispatch(
             healthCheckStatusUpdate([
               {
@@ -502,7 +505,7 @@ function SignTransactionScreen() {
             serializedPSBT
           );
           if (!currentSigner(xfp) || broadcast.locked()) return;
-          dispatch(updatePSBTEnvelops({ signedSerializedPSBT, xfp }));
+          dispatch(checkedSignerUpdate({ signedSerializedPSBT, xfp }));
           dispatch(
             healthCheckStatusUpdate([
               {
@@ -528,7 +531,7 @@ function SignTransactionScreen() {
               signer,
               errorText
             );
-            dispatch(updatePSBTEnvelops({ signedSerializedPSBT, xfp }));
+            dispatch(checkedSignerUpdate({ signedSerializedPSBT, xfp }));
             dispatch(
               healthCheckStatusUpdate([
                 {
@@ -558,7 +561,7 @@ function SignTransactionScreen() {
         serializedPSBTEnvelop.serializedPSBT,
         signedSerializedPSBT
       );
-      dispatch(updatePSBTEnvelops({ xfp: activeXfp, txHex: tx.toHex() }));
+      dispatch(checkedSignerUpdate({ xfp: activeXfp, txHex: tx.toHex() }));
       dispatch(
         healthCheckStatusUpdate([
           {
@@ -569,7 +572,7 @@ function SignTransactionScreen() {
       );
       return;
     }
-    dispatch(updatePSBTEnvelops({ signedSerializedPSBT, xfp: activeXfp }));
+    dispatch(checkedSignerUpdate({ signedSerializedPSBT, xfp: activeXfp }));
     dispatch(
       healthCheckStatusUpdate([
         {
@@ -805,6 +808,18 @@ function SignTransactionScreen() {
           primaryCallback={() => {
             if (areSignaturesSufficient()) {
               if (sender.id !== vaultId || defaultVault.id !== vaultId) return;
+              if (
+                !matchesConfirmation(
+                  sendAndReceive,
+                  tnxDetails.transactionPriority,
+                  { addresses, amounts },
+                  vaultId,
+                  defaultVault.networkType
+                )
+              ) {
+                showToast(errorText.sendReviewRequired);
+                return;
+              }
               const submission = broadcast.claim();
               if (!submission) return;
               dispatch(sendPhaseThreeReset());

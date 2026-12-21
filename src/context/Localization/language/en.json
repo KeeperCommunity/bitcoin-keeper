@@ -2122,6 +2122,7 @@
     "pendingTransactonSuccesful": "New pending transaction saved successfully",
     "sendSyncPending": "Wallet is still syncing. Please wait until sync is complete before sending.",
     "sendMaxSyncPending": "Wallet is still syncing. Please wait until sync is complete before using Send Max.",
+    "sendReviewRequired": "This payment could not be verified. Go back, prepare a new transaction and review it before signing.",
     "sendSyncRetry": "Could not verify this wallet. Check your node connection and tap to retry.",
     "sendInputsChanged": "Transaction details changed. Go back and review the recipient, amount and inputs.",
     "sendBroadcastReady": "Wallet synced. Tap Broadcast again to send.",

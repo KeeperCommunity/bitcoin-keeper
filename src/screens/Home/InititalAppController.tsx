@@ -35,7 +35,7 @@ import { initializeSentry } from 'src/services/sentry';
 import Relay from 'src/services/backend/Relay';
 import { generateDataFromPSBT } from 'src/utils/utilities';
 import { getKeyUID } from 'src/utils/utilities';
-import { updatePSBTEnvelops } from 'src/store/reducers/send_and_receive';
+import { checkedSignerUpdate } from 'src/screens/SignTransaction/signerReceipt';
 import { decrypt, getHashFromKey } from 'src/utils/service-utilities/encryption';
 import { CommonActions, useNavigationState } from '@react-navigation/native';
 import { updateCachedPsbtEnvelope } from 'src/store/reducers/cachedTxn';
@@ -204,7 +204,7 @@ function InititalAppController({ navigation, electrumErrorVisible, setElectrumEr
                 state.sendAndReceive.sendPhaseTwo.serializedPSBTEnvelops.length &&
                 activeRoute != 'Home'
               ) {
-                dispatch(updatePSBTEnvelops({ xfp, signedSerializedPSBT: psbt }));
+                dispatch(checkedSignerUpdate({ xfp, signedSerializedPSBT: psbt }));
                 const navState = navigation.getState();
                 const routeIndex = navState.routes.findIndex(
                   (route) => route.name === 'SignTransactionScreen'

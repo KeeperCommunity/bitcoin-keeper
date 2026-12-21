@@ -10,7 +10,7 @@ import NfcPrompt from 'src/components/NfcPromptAndroid';
 import ScreenWrapper from 'src/components/ScreenWrapper';
 import { receivePSBTFromColdCard, receiveTxHexFromColdCard } from 'src/hardware/coldcard';
 import { useDispatch } from 'react-redux';
-import { updatePSBTEnvelops } from 'src/store/reducers/send_and_receive';
+import { checkedSignerUpdate } from 'src/screens/SignTransaction/signerReceipt';
 import { updateKeyDetails } from 'src/store/sagaActions/wallets';
 import useNfcModal from 'src/hooks/useNfcModal';
 import { healthCheckStatusUpdate } from 'src/store/sagaActions/bhr';
@@ -125,7 +125,7 @@ function SignWithColdCard({ route }: { route }) {
           }
           if (!isRemoteKey && !currentSigner(vaultKey.xfp)) return;
           validatePSBT(serializedPSBTEnvelop.serializedPSBT, data, signer, errorText);
-          dispatch(updatePSBTEnvelops({ signedSerializedPSBT: data, xfp: vaultKey.xfp }));
+          dispatch(checkedSignerUpdate({ signedSerializedPSBT: data, xfp: vaultKey.xfp }));
           navigation.goBack();
         } catch (err) {
           showToast(err?.message ?? common.somethingWrong, <ToastErrorIcon />);
@@ -196,7 +196,7 @@ function SignWithColdCard({ route }: { route }) {
         if (!isMultisig) {
           const { txn } = await receiveTxHexFromColdCard();
           if (!isRemoteKey && !currentSigner(vaultKey.xfp)) return;
-          dispatch(updatePSBTEnvelops({ xfp: vaultKey.xfp, txHex: txn }));
+          dispatch(checkedSignerUpdate({ xfp: vaultKey.xfp, txHex: txn }));
         } else {
           const { psbt } = await receivePSBTFromColdCard();
           if (!isRemoteKey && !currentSigner(vaultKey.xfp)) return;
@@ -224,7 +224,7 @@ function SignWithColdCard({ route }: { route }) {
             );
             return;
           }
-          dispatch(updatePSBTEnvelops({ signedSerializedPSBT: psbt, xfp: vaultKey.xfp }));
+          dispatch(checkedSignerUpdate({ signedSerializedPSBT: psbt, xfp: vaultKey.xfp }));
           dispatch(
             updateKeyDetails(vaultKey, 'registered', {
               registered: true,
@@ -260,7 +260,7 @@ function SignWithColdCard({ route }: { route }) {
       try {
         if (!isRemoteKey && !currentSigner(vaultKey.xfp)) return;
         const signedPsbt = records[0].data;
-        dispatch(updatePSBTEnvelops({ signedSerializedPSBT: signedPsbt, xfp: vaultKey.xfp }));
+        dispatch(checkedSignerUpdate({ signedSerializedPSBT: signedPsbt, xfp: vaultKey.xfp }));
         navigation.goBack();
       } catch (error) {
         throw new Error();

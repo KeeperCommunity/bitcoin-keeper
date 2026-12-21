@@ -7,6 +7,7 @@
 /* eslint-disable prefer-destructuring */
 
 import * as bitcoinJS from 'bitcoinjs-lib';
+import { matchesDraft, unsignedHex } from './signerReceipt';
 
 import config from 'src/utils/service-utilities/config';
 import { parseInt } from 'lodash';
@@ -2163,6 +2164,7 @@ export default class WalletOperations {
     if (canSubmit && !canSubmit()) throw new Error('SEND_REFRESH_REQUIRED');
     if (wallet.entityKind === EntityKind.VAULT) {
       // case: vault(single/multi-sig)
+      const reviewedHex = unsignedHex(PSBT);
       const { signers: vaultKeys } = wallet as Vault;
       const serializedPSBTEnvelops: SerializedPSBTEnvelop[] = [];
 
@@ -2205,10 +2207,17 @@ export default class WalletOperations {
         serializedPSBTEnvelops.push(serializedPSBTEnvelop);
       }
 
-      return {
-        serializedPSBTEnvelops,
-        cachedTxid: hash256(PSBT.toBase64()),
+      const cachedTxid = hash256(PSBT.toBase64());
+      // Retain the local draft separately when signer responses replace serializedPSBT.
+      const review = {
+        unsignedHex: reviewedHex,
+        changeAddress: change?.address,
+        cachedTxid,
+        vaultId: wallet.id,
+        network: wallet.networkType,
       };
+      for (const envelope of serializedPSBTEnvelops) envelope.review = review;
+      return { serializedPSBTEnvelops, cachedTxid };
     } else {
       // case: wallet(single-sig)
       const { signedPSBT } = WalletOperations.signHotWalletTransaction(
@@ -2366,6 +2375,16 @@ export default class WalletOperations {
       txHex = tx.extractTransaction().toHex();
     }
 
+    const { settings, sendAndReceive } = store.getState();
+    const draft = sendAndReceive?.sendPhaseTwo;
+    if (
+      !txHex ||
+      wallet.networkType !== settings.bitcoinNetworkType ||
+      draft?.serializedPSBTEnvelops !== serializedPSBTEnvelops ||
+      !matchesDraft(serializedPSBTEnvelops, draft.cachedTxid, wallet.id, wallet.networkType, txHex)
+    ) {
+      throw new Error('Signed transaction does not match the reviewed draft');
+    }
     const txid = await this.broadcastTransaction(wallet, txHex, inputs, beforeBroadcast);
     return {
       txid,

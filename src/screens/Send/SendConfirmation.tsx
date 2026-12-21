@@ -70,6 +70,7 @@ import useExchangeRates from 'src/hooks/useExchangeRates';
 import Relay from 'src/services/backend/Relay';
 import { captureBackupWriteIntent, currentBackupAccountSession } from 'src/services/backup/transport';
 
+import { matchesConfirmation } from '../SignTransaction/signerReceipt';
 import { reviewInputs, reviewPriority, sendError, showPrioritySelector } from './sendReview';
 import { useSendRefresh } from './useSendRefresh';
 
@@ -301,7 +302,18 @@ function SendConfirmation({ route }) {
   const walletKey = walletReviewKey(originAppId, sender);
   // A refresh begun during a pending payment may predate its acceptance.
   const openedDuringSend = useRef(pendingWallets.has(walletKey)).current;
+  const matchesPayment = () => {
+    const draft = store.getState().sendAndReceive;
+    return (
+      draft.sendPhaseTwo === phaseTwo &&
+      matchesConfirmation(draft, transactionPriority, { addresses, amounts }, sender.id, bitcoinNetworkType)
+    );
+  };
   const canReview = () => {
+    if (isCachedTransaction && !matchesPayment()) {
+      showToast(errorText.sendReviewRequired, <ToastErrorIcon />);
+      return false;
+    }
     const outcome = walletOutcomes.get(preparation);
     if (walletKey && (openedDuringSend || pendingWallets.has(walletKey) || outcome)) {
       if (refresh.ownsAttempt()) {
@@ -485,6 +497,12 @@ function SendConfirmation({ route }) {
 
   useEffect(() => {
     if (serializedPSBTEnvelops?.length && inProgress && refresh.ownsAttempt()) {
+      if (!matchesPayment()) {
+        submission.current = null;
+        setProgress(false);
+        showToast(errorText.sendReviewRequired, <ToastErrorIcon />);
+        return;
+      }
       if (isCachedTransaction) {
         // perform UTXO validation for cached transaction
         const isValid = validateUTXOsForCachedTxn();
