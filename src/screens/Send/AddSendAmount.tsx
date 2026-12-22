@@ -120,12 +120,12 @@ function AddSendAmount({ route }) {
     parentScreen === MANAGEWALLETS ||
     parentScreen === VAULTSETTINGS ||
     parentScreen === WALLETSETTINGS;
-  const spendableBalance = [
+  const spendableCoins = [
     ...(sender.specs.confirmedUTXOs ?? []),
     ...(sender.specs.unconfirmedUTXOs ?? []),
   ]
-    .filter((u) => u.spendability !== 'doNotSpend')
-    .reduce((sum, u) => sum + u.value, 0);
+    .filter((u) => u.spendability !== 'doNotSpend');
+  const spendableBalance = spendableCoins.reduce((sum, u) => sum + u.value, 0);
 
   const isDarkMode = colorMode === 'dark';
   const [localCurrencyKind, setLocalCurrencyKind] = useState(currentCurrency);
@@ -148,13 +148,21 @@ function AddSendAmount({ route }) {
     availableToSpend -= totalSpent;
   }
 
+  const fees = averageTxFees?.[bitcoinNetworkType];
+  const feePerByte = transactionPriority === TxPriority.CUSTOM
+    ? customFeePerByte
+    : fees?.[transactionPriority]?.feePerByte;
+  const validRate = Number.isSafeInteger(feePerByte) && feePerByte > 0;
   const refresh = useSendRefresh(sender, selectedUTXOs, undefined, false, 'new', {
     addresses: [...finalRecipients.map((recipient) => recipient.address), address],
-    edit: [amount, currentAmount, finalRecipients, transactionPriority, customFeePerByte,
+    edit: [amount, currentAmount, finalRecipients, transactionPriority, feePerByte,
       satsEnabled, localCurrencyKind, isSendingMax],
   });
-  const maxKey = JSON.stringify([refresh.attempt, refresh.selection, transactionPriority, customFeePerByte,
-    availableToSpend, satsEnabled, address]);
+  const maxKey = JSON.stringify([
+    refresh.attempt, refresh.selection, transactionPriority, feePerByte, finalRecipients,
+    availableToSpend, satsEnabled, address, miniscriptSelectedSatisfier?.selectedScriptWitness?.asm,
+    isSendingMax && !haveSelectedUTXOs && spendableCoins.map((coin) => coin.value),
+  ]);
   const maxSats = maximum?.key === maxKey && refresh.ready ? maximum.sats : 0;
   const maxAmountToSend = maxSats ? maxSats / (satsEnabled ? 1 : SATOSHIS_IN_BTC) : null;
 
@@ -238,16 +246,28 @@ function AddSendAmount({ route }) {
   }, [amountToSend, haveSelectedUTXOs, availableToSpend]);
 
   useEffect(() => {
-    if (!isSendingMax || !refresh.ready || !refresh.check(true)) return;
-    const feePerByte = transactionPriority === TxPriority.CUSTOM
-      ? customFeePerByte
-      : averageTxFees[bitcoinNetworkType][transactionPriority].feePerByte;
-    const { fee } = WalletOperations.calculateSendMaxFee(
+    if (!isSendingMax || !refresh.ready) return;
+    if (!refresh.check(true)) {
+      setMaximum(null);
+      return;
+    }
+    const fee = validRate ? WalletOperations.calculateSendMaxFee(
       sender, [...finalRecipients, { address, amount: 0 }],
-      Number(feePerByte || averageTxFees[bitcoinNetworkType][TxPriority.LOW].feePerByte),
-      selectedUTXOs, miniscriptSelectedSatisfier
-    );
-    onSendMax(fee);
+      feePerByte, selectedUTXOs, miniscriptSelectedSatisfier
+    )?.fee : 0;
+    const sats = availableToSpend - fee;
+    if (!Number.isSafeInteger(fee) || fee <= 0 || !Number.isSafeInteger(sats) || sats <= 0) {
+      setMaximum(null);
+      setAmount('0');
+      setCurrentAmount('0');
+      if (!validRate) showToast(errorText.averageFeeError);
+      else showToast(haveSelectedUTXOs ? errorText.selectEnoughUTXOstoAccommodateFee : errorText.insufficientBalance);
+      return;
+    }
+    setMaximum({ key: maxKey, sats });
+    setAmount(localCurrencyKind === CurrencyKind.BITCOIN
+      ? (satsEnabled ? String(sats) : Number(SatsToBtc(sats)).toFixed(8))
+      : convertSatsToFiat(sats).toFixed(2));
   }, [refresh.ready, maxKey, isSendingMax]);
 
   useEffect(() => {
@@ -261,27 +281,6 @@ function AddSendAmount({ route }) {
       : convertToSats(currentAmount, localCurrencyKind);
     setAmountToSend(String(satsAmount));
   }, [currentAmount, localCurrencyKind, isSendingMax, maxSats]);
-
-  const onSendMax = (sendMaxFee: number) => {
-    if (!sendMaxFee) return;
-
-    if (availableToSpend) {
-      const sendMaxBalance = Math.max(availableToSpend - sendMaxFee, 0);
-      setMaximum({ key: maxKey, sats: sendMaxBalance });
-
-      if (localCurrencyKind === CurrencyKind.BITCOIN) {
-        const amountToSet = sendMaxBalance;
-        if (satsEnabled) {
-          setAmount(amountToSet.toFixed(0));
-        } else {
-          setAmount(Number(SatsToBtc(amountToSet)).toFixed(8));
-        }
-      } else {
-        const amountToSet = Number(sendMaxBalance);
-        setAmount(convertSatsToFiat(amountToSet).toFixed(2));
-      }
-    }
-  };
 
   const navigateToNext = async () => {
     const amountInSats = isSendingMax
@@ -325,22 +324,26 @@ function AddSendAmount({ route }) {
     );
   };
 
+  const validAmount = Number.isFinite(Number(amount)) && Number(amount) > 0;
   const executeSendPhaseOne = () => {
-    if (!refresh.check(isSendingMax) || refresh.submitting() ||
-      (isSendingMax && !maxAmountToSend)) return;
-    dispatch(sendPhaseOneReset());
-    if (!amountToSend || amountToSend === '0') {
+    if (!refresh.check(isSendingMax) || refresh.submitting() || (isSendingMax && !maxAmountToSend))
+      return;
+    const amountInSats = isSendingMax ? maxSats : Number(convertToSats(currentAmount, localCurrencyKind));
+    if (!validAmount || !Number.isSafeInteger(amountInSats) || amountInSats <= 0 ||
+        !Number.isSafeInteger(availableToSpend) || amountInSats > availableToSpend) {
       showToast(errorText.enterValidAmount);
       return;
     }
-    const amountInSats = isSendingMax
-      ? maxSats
-      : convertToSats(currentAmount, localCurrencyKind);
+    if (currentRecipientIdx === totalRecipients && !validRate) {
+      showToast(errorText.averageFeeError);
+      return;
+    }
+    dispatch(sendPhaseOneReset());
 
     const recipients = [...finalRecipients];
     recipients.push({
       address,
-      amount: parseInt(amountInSats, 10),
+      amount: amountInSats,
       name: internalRecipients[internalRecipients.length - 1]
         ? internalRecipients[internalRecipients.length - 1].presentationData.name
         : '',
@@ -497,13 +500,17 @@ function AddSendAmount({ route }) {
         </TouchableOpacity>
       )}
       <AmountDetailsInput
-        amount={amount}
+        amount={isSendingMax && !maxSats ? '0' : amount}
         currentAmount={isSendingMax && !maxSats ? '0' : currentAmount}
         setCurrentAmount={setCurrentAmount}
         equivalentAmount={equivalentAmount}
         setEquivalentAmount={setEquivalentAmount}
         satsEnabled={satsEnabled}
-        handleSendMax={currentRecipientIdx === totalRecipients ? () => { if (refresh.check(true)) setIsSendingMax(true); } : null}
+        handleSendMax={currentRecipientIdx === totalRecipients ? () => {
+          if (!refresh.check(true)) return;
+          if (isSendingMax && !maxSats) refresh.retry();
+          else setIsSendingMax(true);
+        } : null}
         localCurrencyKind={localCurrencyKind}
         setLocalCurrencyKind={setLocalCurrencyKind}
         currencyCode={currencyCode}
@@ -534,13 +541,13 @@ function AddSendAmount({ route }) {
                 <Text fontSize={12} style={{ marginLeft: wp(2), marginTop: wp(3.5) }}>{` ${
                   (transactionPriority === TxPriority.CUSTOM
                     ? customEstBlocks
-                    : averageTxFees[bitcoinNetworkType][transactionPriority].estimatedBlocks ?? 0) *
+                    : fees?.[transactionPriority]?.estimatedBlocks ?? 0) *
                   10
                 } mins`}</Text>
                 <Text fontSize={12} style={{ marginLeft: wp(20), marginTop: wp(3.5) }}>
                   {transactionPriority === TxPriority.CUSTOM
                     ? customFeePerByte
-                    : averageTxFees[bitcoinNetworkType][transactionPriority].feePerByte ?? 0}{' '}
+                    : fees?.[transactionPriority]?.feePerByte ?? 0}{' '}
                   sats/vbyte
                 </Text>
               </Box>
@@ -566,7 +573,10 @@ function AddSendAmount({ route }) {
       <Box style={styles.ctaBtnWrapper}>
         <Buttons
           primaryText={currentRecipientIdx === totalRecipients ? common.send : common.next}
-          primaryDisable={Boolean(!refresh.ready || Number(amount) <= 0 || errorMessage || (isSendingMax && !maxAmountToSend))}
+          primaryDisable={Boolean(
+            !refresh.ready || !validAmount || errorMessage ||
+            (currentRecipientIdx === totalRecipients && !validRate) || (isSendingMax && !maxAmountToSend)
+          )}
           primaryCallback={executeSendPhaseOne}
           fullWidth
         />
@@ -582,11 +592,11 @@ function AddSendAmount({ route }) {
         }}
         secondaryButtonText={common.cancel}
         secondaryCallback={() => setTransPriorityModalVisible(false)}
-        Content={() => (
+        Content={() => fees?.low && fees.medium && fees.high ? (
           <PriorityModal
             selectedPriority={transactionPriority}
             setSelectedPriority={setTransactionPriority}
-            averageTxFees={averageTxFees[bitcoinNetworkType]}
+            averageTxFees={fees}
             customFeePerByte={customFeePerByte}
             onOpenCustomPriorityModal={openCustomPriorityModal}
             customEstBlocks={customEstBlocks}
@@ -594,7 +604,7 @@ function AddSendAmount({ route }) {
             estimationSign={estimationSign}
             setEstimationSign={setEstimationSign}
           />
-        )}
+        ) : <Text>{errorText.averageFeeError}</Text>}
       />
       {visibleCustomPriorityModal && (
         <CustomPriorityModal

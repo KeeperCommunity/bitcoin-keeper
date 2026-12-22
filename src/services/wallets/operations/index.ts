@@ -1053,67 +1053,54 @@ export default class WalletOperations {
     selectedUTXOs?: UTXO[],
     miniscriptSelectedSatisfier?: MiniscriptTxSelectedSatisfier
   ): { fee: number } => {
-    let inputUTXOs;
-    if (selectedUTXOs && selectedUTXOs.length) {
-      inputUTXOs = selectedUTXOs;
-    } else {
-      inputUTXOs = WalletOperations.getSpendableUTXOs(wallet);
+    // Zero is the existing no-quote value for donation and migration callers.
+    const unavailable = { fee: 0 };
+    if (!Number.isSafeInteger(feePerByte) || feePerByte <= 0 || !recipients?.length)
+      return unavailable;
+
+    const coins = selectedUTXOs?.length ? selectedUTXOs : WalletOperations.getSpendableUTXOs(wallet);
+    if (!coins.length || coins.some((coin) => !Number.isSafeInteger(coin.value) || coin.value <= 0))
+      return unavailable;
+
+    let remaining = coins.reduce((total, coin) => total + coin.value, 0);
+    if (!Number.isSafeInteger(remaining)) return unavailable;
+    const last = recipients.length - 1;
+    const targets = [];
+    for (const [index, { address, amount }] of recipients.entries()) {
+      if (!address || !Number.isSafeInteger(amount) || amount < (index === last ? 0 : 1))
+        return unavailable;
+      if (index !== last) remaining -= amount;
+      if (remaining <= 0) return unavailable;
+      targets.push({ address, value: index === last ? remaining : amount });
     }
 
-    inputUTXOs = updateInputsForFeeCalculation(wallet, inputUTXOs, miniscriptSelectedSatisfier);
+    const inputs = updateInputsForFeeCalculation(wallet, coins, miniscriptSelectedSatisfier);
+    const outputs = updateOutputsForFeeCalculation(targets, wallet.networkType);
+    const { fee } = fixedCoinselect(wallet, inputs, outputs, feePerByte);
+    if (!Number.isSafeInteger(fee) || fee <= 0) return unavailable;
 
-    let availableBalance = 0;
-    inputUTXOs.forEach((utxo) => {
-      availableBalance += utxo.value;
-    });
-
-    let outputUTXOs = [];
-
-    let remainingBalance = availableBalance;
-    for (let i = 0; i < recipients.length; i++) {
-      const recipient = recipients[i];
-      if (i === recipients.length - 1) {
-        outputUTXOs.push({
-          address: recipient.address,
-          value: remainingBalance,
-        });
-      } else {
-        outputUTXOs.push({
-          address: recipient.address,
-          value: recipient.amount,
-        });
-        remainingBalance -= recipient.amount;
-      }
-    }
-    outputUTXOs = updateOutputsForFeeCalculation(outputUTXOs, wallet.networkType);
-
-    let { inputs, outputs, fee } = fixedCoinselect(wallet, inputUTXOs, outputUTXOs, feePerByte);
-
-    let i = 0;
-    const MAX_RETRIES = 10000; // Could raise to allow more retries in case of many uneconomic UTXOs in a wallet
-    while ((!inputs || !outputs) && i < MAX_RETRIES) {
-      let netAmount = 0;
-      recipients.forEach((recipient) => {
-        netAmount += recipient.amount;
-      });
-      if (outputUTXOs && outputUTXOs.length) {
-        outputUTXOs[outputUTXOs.length - 1].value = remainingBalance - fee - i;
-      }
-
-      ({ inputs, outputs, fee } = fixedCoinselect(
-        wallet,
-        deepClone(inputUTXOs),
-        deepClone(outputUTXOs),
-        feePerByte
-      ));
-      i++;
-    }
-
-    fee = remainingBalance - outputs[outputs.length - 1].value;
-
-    return {
-      fee,
+    const funded = (value: number) => {
+      outputs[last].value = value;
+      const result = fixedCoinselect(wallet, inputs, outputs, feePerByte);
+      return result.inputs?.length && result.outputs?.length &&
+        Number.isSafeInteger(result.fee) && result.fee > 0;
     };
+
+    // Usually the first fee-adjusted target fits. If coinselect skips
+    // uneconomic inputs, first check whether even one satoshi is possible.
+    let upper = remaining - fee;
+    if (upper <= 0) return unavailable;
+    if (funded(upper)) return { fee };
+    if (upper === 1 || !funded(1)) return unavailable;
+
+    // Find the largest funded target without stepping down one satoshi at a time.
+    let best = 1;
+    while (upper - best > 1) {
+      const candidate = best + Math.floor((upper - best) / 2);
+      if (funded(candidate)) best = candidate;
+      else upper = candidate;
+    }
+    return { fee: remaining - best };
   };
 
   static prepareTransactionPrerequisites = (
