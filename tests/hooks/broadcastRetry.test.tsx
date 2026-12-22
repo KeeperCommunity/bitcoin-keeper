@@ -3,6 +3,8 @@ import { act, create, ReactTestRenderer } from 'react-test-renderer';
 import { END, runSaga, stdChannel } from 'redux-saga';
 import { unsignedHex } from 'src/services/wallets/operations/signerReceipt';
 import { networks, Psbt, Transaction } from 'bitcoinjs-lib';
+import { checkedSignerUpdate } from 'src/screens/SignTransaction/signerReceipt';
+import reducer from 'src/store/reducers/send_and_receive';
 import { useBroadcast } from 'src/screens/SignTransaction/useBroadcast';
 import { ELECTRUM_CLIENT } from 'src/services/electrum/client';
 import { EntityKind, TxPriority } from 'src/services/wallets/enums';
@@ -25,7 +27,10 @@ jest.mock('src/constants/Bitcoin', () => ({ isTestnet: () => true }));
 jest.mock('src/services/wallets/operations/utils', () => ({}));
 jest.mock('src/services/wallets/operations/miniscript/miniscript', () => ({}));
 jest.mock('src/store/sagas/network', () => ({}));
-jest.mock('src/store/sagas/utxos', () => ({}));
+const mockLabels = jest.fn();
+jest.mock('src/store/sagas/utxos', () => ({
+  transactionLabelsWorker: (action) => mockLabels(action),
+}));
 jest.mock('src/store/reducers/network', () => ({}));
 jest.mock('src/store/reducers/login', () => ({
   setElectrumNotConnectedErr: () => ({ type: 'offline' }),
@@ -49,7 +54,7 @@ let sequence = 0;
 
 function Probe() {
   const refresh: Parameters<typeof useBroadcast>[0] = {
-    revision: {},
+    revision: React.useRef({}).current,
     selection: '',
     prepare: jest.fn(),
     submitting: () => false,
@@ -58,7 +63,7 @@ function Probe() {
     attempt: 'attempt',
     retry: jest.fn(),
     bindSigningDraft: () => true,
-    sameOwner: () => true,
+    sameOwner: () => mockState.storage.appId === 'app',
     ownsAttempt: () => true,
     claimBroadcast: () => true,
     check,
@@ -73,12 +78,13 @@ function mount() {
   });
 }
 
-async function attempt() {
-  await act(async () => {
+function start(note?: string) {
+  let task: ReturnType<typeof runSaga>;
+  act(() => {
     const claim = screen.claim();
     if (!claim) throw new Error('Expected a fresh claim');
     const channel = stdChannel();
-    const task = runSaga({ getState: () => mockState, dispatch, channel }, sendPhaseThreeWatcher);
+    task = runSaga({ getState: () => mockState, dispatch, channel }, sendPhaseThreeWatcher);
     const wallet = {
       id: 'vault',
       networkType: 'TESTNET',
@@ -89,9 +95,16 @@ async function attempt() {
     channel.put({
       type: SEND_PHASE_THREE,
       ...claim,
-      payload: { wallet, txnPriority: TxPriority.LOW },
+      payload: { wallet, txnPriority: TxPriority.LOW, note },
     });
     channel.put(END);
+  });
+  return task;
+}
+
+async function attempt() {
+  const task = start();
+  await act(async () => {
     await task.toPromise();
   });
 }
@@ -110,6 +123,7 @@ beforeEach(() => {
         cachedTxid: `retry-${sequence}`,
         serializedPSBTEnvelops: [
           {
+            xfp: 'first',
             serializedPSBT: psbt.toBase64(),
             txHex: tx.toHex(),
             review: {
@@ -200,4 +214,125 @@ test('a substituted payment fails before submission and a matching retry reaches
   expect(rpc).toHaveBeenCalledTimes(1);
   expect(rpc).toHaveBeenCalledWith(tx.toHex());
   expect(screen.txid).toBe(tx.getId());
+});
+
+// The first device already supplied final bytes. An extra device can still return
+// a valid PSBT for the same reviewed payment through a remote link.
+function addSigner() {
+  const items = mockState.sendAndReceive.sendPhaseTwo.serializedPSBTEnvelops;
+  items.push({ ...items[0], xfp: 'extra', txHex: undefined });
+}
+
+function receive() {
+  const signedSerializedPSBT = psbt
+    .clone()
+    .updateInput(0, { finalScriptWitness: Buffer.from([1, 1, 1]) })
+    .toBase64();
+  const prior = mockState.sendAndReceive;
+  mockState.sendAndReceive = reducer(
+    prior,
+    checkedSignerUpdate({ xfp: 'extra', signedSerializedPSBT })
+  );
+  expect(mockState.sendAndReceive.sendPhaseTwo).not.toBe(prior.sendPhaseTwo);
+  expect(mockState.sendAndReceive.sendPhaseTwo.serializedPSBTEnvelops[1].isSigned).toBe(true);
+  act(() => tree.update(<Probe />));
+}
+
+function delayedBroadcast() {
+  let finish: (id: string) => void;
+  rpc.mockReturnValueOnce(
+    new Promise<string>((resolve) => {
+      finish = resolve;
+    })
+  );
+  const task = start('fixture note');
+  expect(rpc).toHaveBeenCalledWith(tx.toHex());
+  expect(screen.busy).toBe(true);
+  return async () => {
+    await act(async () => {
+      finish(tx.getId());
+      await task.toPromise();
+    });
+  };
+}
+
+test.each([false, true])(
+  'RPC success survives a late signer update (receipt=%s)',
+  async (receipt) => {
+    addSigner();
+    const finish = delayedBroadcast();
+    if (receipt) receive();
+    expect(screen.claim()).toBeNull();
+    await finish();
+    expect(screen.unknown).toBe(false);
+    expect(screen.txid).toBe(tx.getId());
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch.mock.calls[0][0].payload).toEqual({ successful: true, txid: tx.getId() });
+    expect(mockLabels).toHaveBeenCalledTimes(1);
+    expect(mockLabels.mock.calls[0][0].payload).toMatchObject({
+      txId: tx.getId(),
+      note: 'fixture note',
+    });
+    act(() => tree.unmount());
+    mount();
+    expect(screen.txid).toBe(tx.getId());
+    expect(screen.claim()).toBeNull();
+    expect(rpc).toHaveBeenCalledTimes(1);
+  }
+);
+
+test.each(['account', 'preparation', 'review'])(
+  'late receipt cannot authorize a replaced %s',
+  async (field) => {
+    addSigner();
+    const finish = delayedBroadcast();
+    receive();
+    const draft = mockState.sendAndReceive;
+    if (field === 'account') mockState.storage.appId = 'other';
+    if (field === 'preparation')
+      mockState.sendAndReceive = { ...draft, sendPhaseOne: { ...draft.sendPhaseOne } };
+    if (field === 'review')
+      mockState.sendAndReceive = {
+        ...draft,
+        sendPhaseTwo: JSON.parse(JSON.stringify(draft.sendPhaseTwo)),
+      };
+    act(() => tree.update(<Probe />));
+    await finish();
+    expect(screen.txid).toBeUndefined();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(mockLabels).not.toHaveBeenCalled();
+  }
+);
+
+test('a receipt before handoff still invalidates the old claim', () => {
+  addSigner();
+  let claim: ReturnType<typeof screen.claim>;
+  act(() => {
+    claim = screen.claim();
+  });
+  receive();
+  expect(claim.isCurrent()).toBe(false);
+  expect(() => claim.onSubmitting()).toThrow('SEND_REFRESH_REQUIRED');
+  expect(rpc).not.toHaveBeenCalled();
+});
+
+test('a late receipt does not turn a lost reply into a retry or a success', async () => {
+  addSigner();
+  let loseReply: () => void;
+  rpc.mockReturnValueOnce(
+    new Promise<string>((_, reject) => {
+      loseReply = () => reject(new Error('response lost'));
+    })
+  );
+  const task = start('fixture note');
+  receive();
+  await act(async () => {
+    loseReply();
+    await task.toPromise();
+  });
+  expect(dispatch.mock.calls[0][0].payload).toEqual({ successful: false, err: 'response lost' });
+  expect(screen.unknown).toBe(true);
+  expect(screen.claim()).toBeNull();
+  expect(mockLabels).not.toHaveBeenCalled();
+  expect(rpc).toHaveBeenCalledTimes(1);
 });

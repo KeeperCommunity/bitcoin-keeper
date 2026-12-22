@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import { useIsFocused } from '@react-navigation/native';
+import { matchesDraft } from 'src/services/wallets/operations/signerReceipt';
 import { store } from 'src/store/store';
 import type { useSendRefresh } from '../Send/useSendRefresh';
 
@@ -37,7 +38,7 @@ export function useBroadcast(
   const origin = useRef({ key, preparation: sendAndReceive.sendPhaseOne }).current;
   const pending = useRef<Broadcast>(null);
   const result = useSyncExternalStore(subscribe, () => broadcasts.get(key));
-  const sameDraft = () => {
+  const sameDraft = (submitted = false) => {
     const draft = store.getState().sendAndReceive;
     return (
       !!cachedTxid &&
@@ -45,10 +46,28 @@ export function useBroadcast(
       refresh.sameOwner() &&
       origin.preparation === draft.sendPhaseOne &&
       draft.customPrioritySendPhaseOne === sendAndReceive.customPrioritySendPhaseOne &&
-      draft.sendPhaseTwo === sendAndReceive.sendPhaseTwo &&
-      draft.sendPhaseTwo.cachedTxid === cachedTxid
+      draft.sendPhaseTwo?.cachedTxid === cachedTxid &&
+      (draft.sendPhaseTwo === sendAndReceive.sendPhaseTwo ||
+        (submitted && sameSignerReviews(draft.sendPhaseTwo)))
     );
   };
+
+  // A checked receipt replaces phase two but retains each immutable local review.
+  // Only an RPC already in flight can outlive the exact phase-two object.
+  function sameSignerReviews(phase: typeof sendAndReceive.sendPhaseTwo) {
+    const original = sendAndReceive.sendPhaseTwo;
+    const items = phase.serializedPSBTEnvelops;
+    return (
+      phase.cachedTxPriority === original.cachedTxPriority &&
+      Array.isArray(items) &&
+      items.length === original.serializedPSBTEnvelops?.length &&
+      items.every((item, i) => {
+        const prior = original.serializedPSBTEnvelops[i];
+        return !!item?.review && item.xfp === prior.xfp && item.review === prior.review;
+      }) &&
+      matchesDraft(items, cachedTxid, vaultId, settings.bitcoinNetworkType)
+    );
+  }
 
   useLayoutEffect(
     () => () => {
@@ -68,7 +87,7 @@ export function useBroadcast(
     const isCurrent = () => {
       const current = broadcasts.get(key);
       return (
-        sameDraft() &&
+        sameDraft(current === submitting) &&
         (current === submitting || (current === connecting && refresh.ownsAttempt()))
       );
     };
@@ -99,7 +118,7 @@ export function useBroadcast(
     claim,
     focused,
     locked: () => broadcasts.has(key),
-    sameDraft,
+    sameDraft: () => sameDraft(),
     busy: result?.status === 'connecting' || result?.status === 'submitting',
     unknown: result?.status === 'unknown',
     txid: result?.txid,
