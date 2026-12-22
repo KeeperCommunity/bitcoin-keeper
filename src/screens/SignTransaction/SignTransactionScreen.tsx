@@ -53,7 +53,7 @@ import {
   validatePSBT,
 } from 'src/utils/utilities';
 import { SentryErrorBoundary } from 'src/services/sentry';
-import { deleteDelayedTransaction, updateDelayedTransaction } from 'src/store/reducers/storage';
+import { deleteDelayedTransaction } from 'src/store/reducers/storage';
 import { Wallet } from 'src/services/wallets/interfaces/wallet';
 import { SendConfirmationRouteParams, tnxDetailsProps } from '../Send/SendConfirmation';
 import SignerModals from './SignerModals';
@@ -444,7 +444,7 @@ function SignTransactionScreen() {
             ])
           );
         } else if (SignerType.POLICY_SERVER === signerType) {
-          const { signedSerializedPSBT, delayed, delayedTransaction } =
+          const { signedSerializedPSBT, delayed, alreadySubmitted } =
             await signTransactionWithSigningServer({
               xfp,
               vault: defaultVault,
@@ -452,14 +452,17 @@ function SignTransactionScreen() {
               signingServerOTP,
               serializedPSBT,
               showOTPModal,
-              showToast,
+              showToast: (message) => {
+                if (currentSigner(xfp) && !broadcast.locked()) showToast(message);
+              },
               fcmToken,
             });
 
           if (!currentSigner(xfp) || broadcast.locked()) return;
-          if (delayed) {
+          if (alreadySubmitted) {
+            showToast(errorText.transactionAlreadySubmitted);
+          } else if (delayed) {
             showToast(errorText.transactionBeingProcessed);
-            dispatch(updateDelayedTransaction(delayedTransaction));
           } else if (signedSerializedPSBT) {
             dispatch(checkedSignerUpdate({ signedSerializedPSBT, xfp }));
             dispatch(
