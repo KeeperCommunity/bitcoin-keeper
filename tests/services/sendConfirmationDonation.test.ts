@@ -1,57 +1,37 @@
-/**
- * Task 6.4 — SendConfirmation isDonation mode: priority selector behavior
- *
- * The priority selector (btn_transactionPriority) is wrapped in {!isDonation && (...)}
- * and the initial transactionPriority defaults to TxPriority.LOW when not provided.
- *
- * These are pure logic tests for the isDonation guard condition and
- * TxPriority.LOW default — extracted from the render logic to avoid
- * the heavy SendConfirmation dependency tree.
- */
+import { TxPriority } from 'src/services/wallets/enums';
+import { reviewPriority, showPrioritySelector, validInputs } from 'src/screens/Send/sendReview';
 
-const TxPriority = { LOW: 'LOW', MEDIUM: 'MEDIUM', HIGH: 'HIGH', CUSTOM: 'CUSTOM' } as const;
-type TxPriorityType = (typeof TxPriority)[keyof typeof TxPriority];
+test('only donations hide priority, with LOW as the ordinary default', () => {
+  expect(showPrioritySelector(true)).toBe(false);
+  expect(showPrioritySelector(false)).toBe(true);
+  expect(reviewPriority(false)).toBe(TxPriority.LOW);
+  expect(reviewPriority(false, undefined, TxPriority.LOW)).toBe(TxPriority.LOW);
+  expect(reviewPriority(false, undefined, TxPriority.HIGH)).toBe(TxPriority.HIGH);
+});
 
-/** Mirrors the priority-selector render guard in SendConfirmation */
-function shouldRenderPrioritySelector(isDonation: boolean): boolean {
-  return !isDonation;
-}
+test('saved priority wins for cached transactions, with LOW fallback', () => {
+  expect(reviewPriority(true, TxPriority.MEDIUM, TxPriority.HIGH)).toBe(TxPriority.MEDIUM);
+  expect(reviewPriority(true, TxPriority.CUSTOM)).toBe(TxPriority.CUSTOM);
+  expect(reviewPriority(true, undefined, TxPriority.HIGH)).toBe(TxPriority.LOW);
+});
 
-/** Mirrors the transactionPriority initialisation logic in SendConfirmation */
-function resolveInitialPriority(
-  isCachedTransaction: boolean,
-  initialTransactionPriority?: TxPriorityType
-): TxPriorityType {
-  return isCachedTransaction
-    ? TxPriority.CUSTOM
-    : initialTransactionPriority || TxPriority.LOW;
-}
-
-describe('SendConfirmation isDonation mode', () => {
-  describe('6.4.1 — priority selector guard', () => {
-    it('hides the priority selector when isDonation is true', () => {
-      expect(shouldRenderPrioritySelector(true)).toBe(false);
-    });
-
-    it('shows the priority selector when isDonation is false', () => {
-      expect(shouldRenderPrioritySelector(false)).toBe(true);
-    });
-  });
-
-  describe('6.4.2 — transactionPriority defaults to LOW in donation flow', () => {
-    it('resolves to LOW when no initial priority supplied (donation case)', () => {
-      const priority = resolveInitialPriority(false, undefined);
-      expect(priority).toBe(TxPriority.LOW);
-    });
-
-    it('honours an explicit LOW priority passed from UTXOManagement', () => {
-      const priority = resolveInitialPriority(false, TxPriority.LOW);
-      expect(priority).toBe(TxPriority.LOW);
-    });
-
-    it('still uses CUSTOM for cached transactions (unrelated to donation)', () => {
-      const priority = resolveInitialPriority(true, TxPriority.MEDIUM);
-      expect(priority).toBe(TxPriority.CUSTOM);
-    });
-  });
+test('donation needs a matching restricted selection and original policy', () => {
+  const coin = {
+    txId: 'fixture',
+    vout: 1,
+    value: 2000,
+    height: 1,
+    address: 'a',
+    spendability: 'doNotSpend',
+  } as const;
+  const pool = { confirmedUTXOs: [coin] };
+  expect(validInputs(pool, pool, [coin], [coin])).toBe(false);
+  expect(validInputs(pool, pool, [coin], [coin], true)).toBe(true);
+  const ordinary = { ...coin, spendability: 'spendable' } as const;
+  expect(validInputs(pool, pool, [], [coin], true, true)).toBe(false);
+  expect(validInputs(pool, pool, [ordinary], [coin], true)).toBe(false);
+  expect(validInputs(pool, { confirmedUTXOs: [ordinary] }, [coin], [coin], true)).toBe(false);
+  expect(validInputs(pool, pool, [{ ...coin, dustReason: 'initial' }], [coin], true)).toBe(false);
+  expect(validInputs(pool, pool, [coin], [coin], true, true)).toBe(true);
+  expect(validInputs({}, pool, [coin], [coin], true)).toBe(false);
 });

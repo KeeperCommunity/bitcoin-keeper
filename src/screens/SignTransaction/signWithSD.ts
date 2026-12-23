@@ -8,14 +8,21 @@ import { signWithTapsigner, readTapsigner } from 'src/hardware/tapsigner';
 import { signWithSatochip, readSatochip } from 'src/hardware/satochip';
 import { signWithColdCard } from 'src/hardware/coldcard';
 import { isSignerAMF, getPsbtForHwi } from 'src/hardware';
-import { EntityKind, XpubTypes } from 'src/services/wallets/enums';
+import { EntityKind, SignerType, XpubTypes } from 'src/services/wallets/enums';
 import SigningServer from 'src/services/backend/SigningServer';
 import { isTestnet } from 'src/constants/Bitcoin';
 import * as PORTAL from 'src/hardware/portal';
 import { getInputsFromPSBT } from 'src/utils/utilities';
 import { generateOutputDescriptors } from 'src/utils/service-utilities/utils';
-import { checkAndUnlock } from '../SigningDevices/SetupPortal';
 import { store } from 'src/store/store';
+import { updateDelayedTransaction } from 'src/store/reducers/storage';
+import { currentBackupAccountSession } from 'src/services/backup/transport';
+import { matchesReceipt } from 'src/services/wallets/operations/signerReceipt';
+import type { Vault } from 'src/services/wallets/interfaces/vault';
+import { hash256 } from 'src/utils/service-utilities/encryption';
+import dbManager from 'src/storage/realm/dbManager';
+import { RealmSchema } from 'src/storage/realm/enum';
+import { checkAndUnlock } from '../SigningDevices/SetupPortal';
 
 export const signTransactionWithTapsigner = async ({
   setTapsignerModal,
@@ -158,6 +165,10 @@ export const signTransactionWithMobileKey = async ({
   return { signedSerializedPSBT };
 };
 
+// A request can outlive its modal and signing screen. Keep only its identity
+// in memory until the server settles, including across remounts.
+const pendingServerRequests = new Set<string>();
+
 export const signTransactionWithSigningServer = async ({
   xfp,
   vault,
@@ -168,8 +179,56 @@ export const signTransactionWithSigningServer = async ({
   showToast,
   fcmToken,
 }) => {
+  const { storage, settings, sendAndReceive } = store.getState();
+  const { appId } = storage;
+  const network = settings.bitcoinNetworkType;
+  const session = currentBackupAccountSession();
+  const vaultId = vault.id;
+  const { cachedTxid, serializedPSBTEnvelops } = sendAndReceive.sendPhaseTwo;
+  const envelope = serializedPSBTEnvelops?.find((item) => item.xfp === xfp);
+  const txid = hash256(serializedPSBT);
+  const request = JSON.stringify([appId, network, txid]);
+
+  // Recheck the original account and vault, independently of the visible draft.
+  const ownsRequest = () => {
+    const state = store.getState();
+    try {
+      if (
+        !appId ||
+        !vaultId ||
+        !xfp ||
+        !envelope?.mfp ||
+        state.storage.appId !== appId ||
+        currentBackupAccountSession() !== session ||
+        state.settings.bitcoinNetworkType !== network ||
+        (dbManager.getObjectByIndex(RealmSchema.KeeperApp) as any)?.id !== appId
+      )
+        return false;
+      const original = dbManager.getObjectById(RealmSchema.Vault, vaultId) as unknown as Vault;
+      return (
+        original?.id === vaultId &&
+        original.networkType === network &&
+        original.signers.some((key) => key.xfp === xfp && key.masterFingerprint === envelope?.mfp)
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  showOTPModal(false);
+  if (
+    !ownsRequest() ||
+    envelope?.signerType !== SignerType.POLICY_SERVER ||
+    envelope.review?.vaultId !== vaultId ||
+    envelope.serializedPSBT !== serializedPSBT ||
+    !matchesReceipt(envelope, cachedTxid, network, { signedSerializedPSBT: serializedPSBT })
+  )
+    return {};
+  if (pendingServerRequests.has(request) || storage.delayedTransactions?.[txid]) {
+    return { alreadySubmitted: true };
+  }
+  pendingServerRequests.add(request);
   try {
-    showOTPModal(false);
     const change = idx(signingPayload, (_) => _[0].change);
     const changeIndex = idx(signingPayload, (_) => _[0].changeIndex);
 
@@ -187,16 +246,34 @@ export const signTransactionWithSigningServer = async ({
       fcmToken
     );
 
+    if (!ownsRequest()) return {};
     if (delayed) {
-      return { delayed, delayedTransaction };
-    } else {
-      if (!signedPSBT) throw new Error('Server Key: failed to sign');
-      return { signedSerializedPSBT: signedPSBT };
+      if (
+        delayed !== true ||
+        signedPSBT ||
+        delayedTransaction?.signedPSBT ||
+        delayedTransaction?.txid !== txid ||
+        delayedTransaction.signerId !== xfp ||
+        delayedTransaction.serializedPSBT !== serializedPSBT ||
+        !Number.isFinite(delayedTransaction.delayUntil) ||
+        typeof delayedTransaction.verificationToken !== 'string' ||
+        !delayedTransaction.verificationToken
+      )
+        throw new Error('Server Key: invalid delayed transaction');
+      if (store.getState().storage.delayedTransactions?.[txid]) return { alreadySubmitted: true };
+      store.dispatch(updateDelayedTransaction(delayedTransaction));
+      return { delayed };
     }
+    if (!signedPSBT) throw new Error('Server Key: failed to sign');
+    return { signedSerializedPSBT: signedPSBT };
   } catch (error) {
-    captureError(error);
-    showToast(`${error.message}`);
+    if (ownsRequest()) {
+      captureError(error);
+      showToast(`${error.message}`);
+    }
     return { signedSerializedPSBT: null };
+  } finally {
+    pendingServerRequests.delete(request);
   }
 };
 

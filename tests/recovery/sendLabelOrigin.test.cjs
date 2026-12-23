@@ -158,7 +158,7 @@ for (const phase of ['Two', 'Three']) test(`send phase ${phase} forwards note an
     compilerOptions: { target: ts.ScriptTarget.ES2020 },
   }).outputText, context);
   const actions = [];
-  await runSaga({
+  const run = (guard = {}) => runSaga({
     getState: () => ({ sendAndReceive: {
       sendPhaseOne: { outputs: { txPrerequisites: {} } },
       customPrioritySendPhaseOne: { outputs: { customTxPrerequisites: {} } },
@@ -166,9 +166,20 @@ for (const phase of ['Two', 'Three']) test(`send phase ${phase} forwards note an
     } }),
     dispatch: action => actions.push(action),
   }, context[`sendPhase${phase}Worker`], {
-    originAppId: 'A', originBackupAccountSession: 7, originBackupWriteIntent: intent,
+    ...guard, originAppId: 'A', originBackupAccountSession: 7, originBackupWriteIntent: intent,
     payload: { wallet: { id: 'wallet', entityKind: 'WALLET' }, note: 'one note' },
   }).toPromise();
+  await run({ canSubmit: () => false });
+  assert.equal(actions.pop().payload.err, 'SEND_REFRESH_REQUIRED');
+  let current = true;
+  await run({ isCurrent: () => {
+    const beforeCompletion = current;
+    current = false;
+    return beforeCompletion;
+  } });
+  assert.deepEqual(actions, []);
+  assert.deepEqual(labels, []);
+  await run();
   assert.equal(actions[0].payload.successful, true);
   assert.equal(labels.length, 1);
   assert.equal(labels[0].originAppId, 'A');

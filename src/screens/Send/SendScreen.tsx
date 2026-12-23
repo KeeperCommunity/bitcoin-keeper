@@ -58,6 +58,7 @@ import { NumberInput } from '../AddWalletScreen/AddNewWallet';
 import WalletHeader from 'src/components/WalletHeader';
 import ThemedColor from 'src/components/ThemedColor/ThemedColor';
 import HexagonIcon from 'src/components/HexagonIcon';
+import { useSendRefresh } from './useSendRefresh';
 
 function SendScreen({ route }) {
   const { colorMode } = useColorMode();
@@ -100,6 +101,8 @@ function SendScreen({ route }) {
     selectedWalletIdFromSelection?: string | null;
   };
 
+  // Address entry only captures ownership. Refresh before calculating amounts.
+  const entry = useSendRefresh(sender, selectedUTXOs, undefined, false, 'entry');
   const { translations } = useContext(LocalizationContext);
   const { common, error: errorTranslation, wallet: walletTranslation, settings } = translations;
   const [paymentInfo, setPaymentInfo] = useState('');
@@ -135,9 +138,10 @@ function SendScreen({ route }) {
   );
 
   useEffect(() => {
-    InteractionManager.runAfterInteractions(() => {
-      dispatch(sendPhasesReset());
+    const reset = InteractionManager.runAfterInteractions(() => {
+      if (entry.ownsAttempt()) dispatch(sendPhasesReset());
     });
+    return () => reset.cancel();
   }, []);
 
   useEffect(() => {
@@ -197,6 +201,10 @@ function SendScreen({ route }) {
   };
 
   const navigateToNext = (address: string, amount?: string, recipient?: Wallet | Vault) => {
+    if (!entry.ownsAttempt()) {
+      showToast(errorTranslation.sendSyncRetry, <ToastErrorIcon />);
+      return;
+    }
     if (!avgFees) {
       showToast(errorTranslation.averageFeeError);
       return;

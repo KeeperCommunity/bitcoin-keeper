@@ -45,9 +45,11 @@ import {
 } from 'src/utils/service-utilities/utils';
 import { installElectrumWalletFixture } from './electrumWalletFixture';
 
+let mockSendPhaseTwo;
 jest.mock('src/store/store', () => ({
   store: {
     getState: () => ({
+      sendAndReceive: { sendPhaseTwo: mockSendPhaseTwo },
       settings: {
         bitcoinNetworkType: 'TESTNET',
       },
@@ -235,12 +237,14 @@ describe('Vault: Single-Sig(1-of-1)', () => {
     );
 
     serializedPSBTEnvelops = (res as any).serializedPSBTEnvelops;
+    mockSendPhaseTwo = res;
     expect(res.cachedTxid).toEqual(expect.any(String));
     expect(serializedPSBTEnvelops).toEqual([
       {
         isMockSigner: true,
         isSigned: true,
         mfp: mobileKey.masterFingerprint,
+        review: expect.objectContaining({ cachedTxid: res.cachedTxid, vaultId: vault.id }),
         serializedPSBT: expect.any(String),
         signerType: mobileKeySigner.type,
         signingPayload: [
@@ -474,6 +478,7 @@ describe('Vault: Multi-sig(2-of-3)', () => {
       signerMap
     );
     serializedPSBTEnvelops = (res as any).serializedPSBTEnvelops;
+    mockSendPhaseTwo = res;
     expect(res.cachedTxid).toEqual(expect.any(String));
     expect(serializedPSBTEnvelops.length).toBe(3);
   });
@@ -796,6 +801,7 @@ describe('Miniscript Vault: 2-of-3 w/ Inheritance Key', () => {
       miniscriptTxElements
     );
     serializedPSBTEnvelops = (res as any).serializedPSBTEnvelops;
+    mockSendPhaseTwo = res;
     expect(res.cachedTxid).toEqual(expect.any(String));
     expect(serializedPSBTEnvelops.length).toBe(3); // 3 signers: mobileKey, seedWordsKey, signingServerKey, doesn't include inheritance key
 
@@ -889,6 +895,7 @@ describe('Miniscript Vault: 2-of-3 w/ Inheritance Key', () => {
       miniscriptTxElements
     );
     const serializedPSBTEnvelops = (res as any).serializedPSBTEnvelops;
+    mockSendPhaseTwo = res;
     expect(res.cachedTxid).toEqual(expect.any(String));
     expect(serializedPSBTEnvelops.length).toBe(4); // 4 signers: mobileKey, seedWordsKey, signingServerKey, seedWordsKeyInheritance
 

@@ -1,85 +1,93 @@
-/**
- * Task 6.1 — UTXOFooter: "Donate Dust" item renders only when doNotSpendUTXOs.length > 0
- */
-jest.mock('src/components/KeeperText', () => {
-  const React = require('react');
-  return ({ children }) => React.createElement('span', null, children);
-});
-
-jest.mock('react-native-device-info', () => ({
-  getVersion: () => '1.0.0',
-  getBuildNumber: () => '100',
-  getSystemName: () => 'iOS',
-  getUniqueId: () => 'mocked-device-id',
-  getManufacturer: () => Promise.resolve('MockedManufacturer'),
-}));
+import React from 'react';
+import { fireEvent, render } from 'src/utils/test-utils';
+import UTXOFooter from 'src/components/UTXOsComponents/UTXOFooter';
+import type { UTXO } from 'src/services/wallets/interfaces';
 
 jest.mock('src/assets/images/send-green.svg', () => 'SendGreen');
 jest.mock('src/assets/images/send-white.svg', () => 'SendWhite');
 
-jest.mock('src/services/wallets/operations/utils', () => ({
-  getPurpose: jest.fn(),
-}));
-
-jest.mock('idx', () => ({
-  __esModule: true,
-  default: jest.fn(),
-}));
-
 jest.mock('src/context/Localization/LocContext', () => {
-  const React = require('react');
-  const mockTranslations = { wallet: { selectToSend: 'Select to Send', donateDust: 'Donate Dust' } };
-  return {
-    LocalizationContext: React.createContext({ translations: mockTranslations }),
-  };
+  const { createContext } = require('react');
+  const translations = { wallet: { selectToSend: 'Select to Send', donateDust: 'Donate Dust' } };
+  return { LocalizationContext: createContext({ translations }) };
 });
 
-import React from 'react';
-import { render } from 'src/utils/test-utils';
-import UTXOFooter from 'src/components/UTXOsComponents/UTXOFooter';
+const spendable: UTXO = {
+  txId: 'tx1',
+  vout: 0,
+  value: 10000,
+  address: 'a1',
+  height: 100,
+  spendability: 'spendable',
+};
+const dust: UTXO = { ...spendable, vout: 1, value: 300, spendability: 'doNotSpend' };
 
-const mockWallet = { entityKind: 'WALLET', derivationDetails: { xDerivationPath: "m/84'/0'/0'" } };
-const spendableUTXO = { txId: 'tx1', vout: 0, value: 10000, address: 'a1', height: 100, spendability: 'spendable' };
-const doNotSpendUTXO = { txId: 'tx2', vout: 0, value: 300, address: 'a2', height: 101, spendability: 'doNotSpend' };
+function renderFooter(utxos: UTXO[], doNotSpendUTXOs: UTXO[], enableSelection = false) {
+  const setEnableSelection = jest.fn();
+  const onDonateDust = jest.fn();
+  const view = render(
+    <UTXOFooter
+      wallet={null}
+      setEnableSelection={setEnableSelection}
+      enableSelection={enableSelection}
+      utxos={utxos}
+      doNotSpendUTXOs={doNotSpendUTXOs}
+      onDonateDust={onDonateDust}
+    />
+  );
+  return { ...view, setEnableSelection, onDonateDust };
+}
 
-describe('UTXOFooter — Donate Dust conditional rendering', () => {
-  it('6.1.1 — renders Donate Dust button when doNotSpendUTXOs has entries', () => {
-    const { getByTestId } = render(
-      <UTXOFooter
-        setEnableSelection={jest.fn()}
-        enableSelection={false}
-        wallet={mockWallet}
-        utxos={[spendableUTXO]}
-        doNotSpendUTXOs={[doNotSpendUTXO]}
-        onDonateDust={jest.fn()}
-      />
+describe('UTXOFooter', () => {
+  it.each([false, true])('toggles selection from %s without donating', (enabled) => {
+    const { getByTestId, setEnableSelection, onDonateDust } = renderFooter(
+      [spendable, dust],
+      [dust],
+      enabled
     );
-    expect(getByTestId('btn_Donate Dust')).toBeTruthy();
+    const select = getByTestId('btn_Select to Send');
+    expect(select).toBeEnabled();
+    fireEvent.press(select);
+    expect(setEnableSelection).toHaveBeenCalledTimes(1);
+    expect(setEnableSelection).toHaveBeenCalledWith(!enabled);
+    expect(onDonateDust).not.toHaveBeenCalled();
   });
 
-  it('6.1.2 — does NOT render Donate Dust button when doNotSpendUTXOs is empty', () => {
-    const { queryByTestId } = render(
-      <UTXOFooter
-        setEnableSelection={jest.fn()}
-        enableSelection={false}
-        wallet={mockWallet}
-        utxos={[spendableUTXO]}
-        doNotSpendUTXOs={[]}
-        onDonateDust={jest.fn()}
-      />
-    );
-    expect(queryByTestId('btn_Donate Dust')).toBeNull();
+  it('disables Select to Send when there are no outputs', () => {
+    const { getByTestId, setEnableSelection, onDonateDust } = renderFooter([], []);
+    const select = getByTestId('btn_Select to Send');
+    expect(select).toBeDisabled();
+    fireEvent.press(select);
+    expect(setEnableSelection).not.toHaveBeenCalled();
+    expect(onDonateDust).not.toHaveBeenCalled();
   });
 
-  it('6.1.3 — does NOT render Donate Dust button when doNotSpendUTXOs is not provided', () => {
-    const { queryByTestId } = render(
+  it('shows Donate Dust for blocked outputs and invokes only the donation callback', () => {
+    const { getByTestId, setEnableSelection, onDonateDust } = renderFooter(
+      [spendable, dust],
+      [dust]
+    );
+    const donate = getByTestId('btn_Donate Dust');
+    expect(donate).toBeEnabled();
+    fireEvent.press(donate);
+    expect(onDonateDust).toHaveBeenCalledTimes(1);
+    expect(setEnableSelection).not.toHaveBeenCalled();
+  });
+
+  it('hides Donate Dust for an empty list', () => {
+    expect(renderFooter([spendable], []).queryByTestId('btn_Donate Dust')).toBeNull();
+  });
+
+  it('hides Donate Dust when the list is omitted', () => {
+    const { getByTestId, queryByTestId } = render(
       <UTXOFooter
+        wallet={null}
         setEnableSelection={jest.fn()}
         enableSelection={false}
-        wallet={mockWallet}
-        utxos={[spendableUTXO]}
+        utxos={[spendable]}
       />
     );
+    expect(getByTestId('btn_Select to Send')).toBeEnabled();
     expect(queryByTestId('btn_Donate Dust')).toBeNull();
   });
 });

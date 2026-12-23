@@ -15,37 +15,30 @@ import useLabelsNew from 'src/hooks/useLabelsNew';
 import CurrencyInfo from 'src/screens/Home/components/CurrencyInfo';
 import { LocalizationContext } from 'src/context/Localization/LocContext';
 import LabelItem from 'src/screens/UTXOManagement/components/LabelItem';
-import { useUTXOSpendability } from 'src/hooks/useUTXOSpendability';
+import { Wallet } from 'src/services/wallets/interfaces/wallet';
+import { Vault } from 'src/services/wallets/interfaces/vault';
+import { SelectionContext, outpoint } from 'src/screens/UTXOManagement/useCoinSelection';
 import Colors from 'src/theme/Colors';
 import KeeperModal from 'src/components/KeeperModal';
 
-export function UTXOLabel(props: {
+const labelDefaults = { center: false, addMoreBtn: false, isSelecting: false };
+
+type LabelProps = Partial<typeof labelDefaults> & {
   labels: Array<{ name: string; isSystem: boolean }>;
-  center?: boolean;
-  addMoreBtn?: boolean;
-  isSelecting?: boolean;
-}) {
+};
+
+export function UTXOLabel({ labels, ...options }: LabelProps) {
   const { colorMode } = useColorMode();
-  const { labels, center, addMoreBtn, isSelecting = false } = props;
-  const [extraLabelCount, setExtraLabelCount] = useState(0);
-  const [extraLabelMap, setExtraLabelMap] = useState(new Map());
-
-  const onLayout = (event, index) => {
-    const { y } = event.nativeEvent.layout;
-    if (y > wp(9)) {
-      extraLabelMap.set(`${index}`, true);
-      setExtraLabelMap(extraLabelMap);
-    } else {
-      extraLabelMap.delete(`${index}`);
-      setExtraLabelMap(extraLabelMap);
-    }
-    setExtraLabelCount(extraLabelMap.size);
-  };
-
-  const onUnmount = (index) => {
-    extraLabelMap.delete(`${index}`);
-    setExtraLabelMap(extraLabelMap);
-    setExtraLabelCount(extraLabelMap.size);
+  const { center, addMoreBtn, isSelecting } = { ...labelDefaults, ...options };
+  const [hidden, setHidden] = useState(new Set<number>());
+  const setHiddenLabel = (index: number, hide: boolean) => {
+    setHidden((prev) => {
+      if (prev.has(index) === hide) return prev;
+      const next = new Set(prev);
+      if (hide) next.add(index);
+      else next.delete(index);
+      return next;
+    });
   };
 
   return (
@@ -56,20 +49,20 @@ export function UTXOLabel(props: {
       }}
     >
       <Box style={[styles.labelList, isSelecting ? {} : { overflow: 'hidden', maxHeight: 28 }]}>
-        {labels
+        {[...labels]
           .sort((a, b) => (a.isSystem < b.isSystem ? 1 : a.isSystem > b.isSystem ? -1 : 0))
           .map((item, index) => (
             <LabelItem
               key={`${item.name + index}`}
               item={item}
-              onLayout={onLayout}
-              onUnmount={onUnmount}
+              onLayout={(event) => setHiddenLabel(index, event.nativeEvent.layout.y > wp(9))}
+              onUnmount={() => setHiddenLabel(index, false)}
               index={index}
               editable={false}
             />
           ))}
       </Box>
-      {extraLabelCount > 0 && !isSelecting && (
+      {hidden.size > 0 && !isSelecting && (
         <Box
           style={[styles.utxoExtraLabel]}
           color={`${colorMode}.headerWhite`}
@@ -80,7 +73,7 @@ export function UTXOLabel(props: {
             color={`${colorMode}.headerWhite`}
             testID="text_extraLabelCount"
           >
-            +{extraLabelCount}
+            +{hidden.size}
           </Text>
         </Box>
       )}
@@ -103,22 +96,12 @@ export function UTXOLabel(props: {
     </Box>
   );
 }
-function UTXOElement({
-  item,
-  enableSelection,
-  selectedUTXOMap,
-  setSelectedUTXOMap,
-  utxoState,
-  setSelectionTotal,
-  navigation,
-  colorMode,
-  labels,
-  currentWallet,
-  isDoNotSpend,
-  onDoNotSpendTap,
-}: any) {
-  const utxoId = `${item.txId}${item.vout}`;
-  const allowSelection = enableSelection;
+
+function UTXOElement({ item, navigation, colorMode, labels, currentWallet }: any) {
+  const { selection, toggle } = useContext(SelectionContext);
+  const utxoId = outpoint(item);
+  const allowSelection = !!selection;
+  const isDoNotSpend = item.spendability === 'doNotSpend';
   const { translations } = useContext(LocalizationContext);
   const { wallet: walletTranslation } = translations;
   const { labels: txNoteLabels } = useLabelsNew({ txid: item.txId });
@@ -130,26 +113,7 @@ function UTXOElement({
         style={styles.utxoCardContainer}
         onPress={() => {
           if (allowSelection) {
-            // Intercept: warn before adding an unselected Do Not Spend coin
-            if (isDoNotSpend && !selectedUTXOMap[utxoId]) {
-              onDoNotSpendTap(item);
-              return;
-            }
-            const mapToUpdate = selectedUTXOMap;
-            if (selectedUTXOMap[utxoId]) {
-              delete mapToUpdate[utxoId];
-            } else {
-              mapToUpdate[utxoId] = true;
-            }
-            setSelectedUTXOMap(mapToUpdate);
-            let utxoSum = 0;
-            utxoState.forEach((utxo) => {
-              const utxoId = `${utxo.txId}${utxo.vout}`;
-              if (mapToUpdate[utxoId]) {
-                utxoSum += utxo.value;
-              }
-            });
-            setSelectionTotal(utxoSum);
+            toggle(utxoId);
           } else {
             navigation.dispatch(
               CommonActions.navigate('UTXOLabeling', { utxo: item, wallet: currentWallet })
@@ -162,7 +126,7 @@ function UTXOElement({
           {allowSelection ? (
             <Box style={{ width: '7%', paddingHorizontal: 15 }}>
               <Box style={styles.selectionViewWrapper}>
-                {selectedUTXOMap[utxoId] ? (
+                {selection.selected.has(utxoId) ? (
                   <Selected />
                 ) : (
                   <Box
@@ -251,40 +215,22 @@ function UTXOElement({
   );
 }
 
-function UTXOList({
-  utxoState,
-  enableSelection,
-  setSelectionTotal,
-  selectedUTXOMap,
-  setSelectedUTXOMap,
-  currentWallet,
-  emptyIcon,
-}) {
+type ListProps = {
+  utxoState: UTXO[];
+  currentWallet: Wallet | Vault;
+  emptyIcon: React.ReactNode;
+};
+
+// Selection changes reach mounted rows without rebuilding the full wallet label map.
+function UTXOList({ utxoState, currentWallet, emptyIcon }: ListProps) {
   const navigation = useNavigation();
   const { colorMode } = useColorMode();
   const { translations } = useContext(LocalizationContext);
   const { wallet: walletTranslation } = translations;
   const { labels } = useLabelsNew({ utxos: utxoState });
-  const { getSpendability } = useUTXOSpendability(currentWallet ?? null);
   const dispatch = useDispatch();
-  const { walletSyncing } = useAppSelector((state) => state.wallet);
-  const syncing = walletSyncing && currentWallet ? !!walletSyncing[currentWallet.id] : false;
+  const syncing = useAppSelector((state) => state.wallet.walletSyncing?.[currentWallet.id]);
   const pullDownRefresh = () => dispatch(refreshWallets([currentWallet], { hardRefresh: true }));
-  const [pendingDoNotSpendUTXO, setPendingDoNotSpendUTXO] = useState<UTXO | null>(null);
-
-  const confirmUseDoNotSpendCoin = () => {
-    if (!pendingDoNotSpendUTXO) return;
-    const utxoId = `${pendingDoNotSpendUTXO.txId}${pendingDoNotSpendUTXO.vout}`;
-    const mapToUpdate = { ...selectedUTXOMap, [utxoId]: true };
-    setSelectedUTXOMap(mapToUpdate);
-    let utxoSum = 0;
-    utxoState.forEach((utxo) => {
-      const id = `${utxo.txId}${utxo.vout}`;
-      if (mapToUpdate[id]) utxoSum += utxo.value;
-    });
-    setSelectionTotal(utxoSum);
-    setPendingDoNotSpendUTXO(null);
-  };
 
   const sortedUTXOs = useMemo(
     () =>
@@ -293,7 +239,7 @@ function UTXOList({
         if (!a.height) return -1;
         if (!b.height) return 1;
         return b.height - a.height;
-      }) || [],
+      }),
     [utxoState]
   );
 
@@ -305,21 +251,14 @@ function UTXOList({
         onRefresh={pullDownRefresh}
         renderItem={({ item }) => (
           <UTXOElement
-            labels={labels ? labels[`${item.txId}:${item.vout}`] || [] : []}
+            labels={labels[outpoint(item)] || []}
             item={item}
-            enableSelection={enableSelection}
-            selectedUTXOMap={selectedUTXOMap}
-            setSelectedUTXOMap={setSelectedUTXOMap}
-            utxoState={utxoState}
-            setSelectionTotal={setSelectionTotal}
             navigation={navigation}
             colorMode={colorMode}
             currentWallet={currentWallet}
-            isDoNotSpend={getSpendability(item.txId, item.vout) === 'doNotSpend'}
-            onDoNotSpendTap={(utxo: UTXO) => setPendingDoNotSpendUTXO(utxo)}
           />
         )}
-        keyExtractor={(item: UTXO) => `${item.txId}${item.vout}${item.confirmed}`}
+        keyExtractor={outpoint}
         showsVerticalScrollIndicator={false}
         ListEmptyComponent={
           <Box style={{ paddingTop: windowHeight > 800 ? hp(80) : hp(100) }}>
@@ -331,22 +270,31 @@ function UTXOList({
           </Box>
         }
       />
-      <KeeperModal
-        visible={pendingDoNotSpendUTXO !== null}
-        close={() => setPendingDoNotSpendUTXO(null)}
-        title={walletTranslation.useDoNotSpendCoin}
-        subTitle={walletTranslation.doNotSpendModalBody}
-        buttonText={walletTranslation.useCoin}
-        buttonCallback={confirmUseDoNotSpendCoin}
-        secondaryButtonText={translations.common.cancel}
-        secondaryCallback={() => setPendingDoNotSpendUTXO(null)}
-        Content={() => null}
-      />
+      <UseCoinWarning />
     </>
   );
 }
 
-export default UTXOList;
+function UseCoinWarning() {
+  const { translations } = useContext(LocalizationContext);
+  const { wallet: walletTranslation } = translations;
+  const { selection, resolveWarning } = useContext(SelectionContext);
+  return (
+    <KeeperModal
+      visible={!!selection?.pending}
+      close={() => resolveWarning(false)}
+      title={walletTranslation.useDoNotSpendCoin}
+      subTitle={walletTranslation.doNotSpendModalBody}
+      buttonText={walletTranslation.useCoin}
+      buttonCallback={() => resolveWarning(true)}
+      secondaryButtonText={translations.common.cancel}
+      secondaryCallback={() => resolveWarning(false)}
+      Content={() => null}
+    />
+  );
+}
+
+export default React.memo(UTXOList);
 
 const styles = StyleSheet.create({
   utxoCardContainer: {
@@ -363,7 +311,6 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     width: '100%',
   },
-  utxoCardWrapper: {},
   utxoInnerView: {
     flexDirection: 'row',
     width: '100%',
@@ -388,20 +335,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'flex-end',
   },
-  amountText: {
-    fontSize: 19,
-    letterSpacing: 0.95,
-    marginHorizontal: 3,
-    marginRight: 3,
-  },
   transactionIdText: {
     fontSize: 14,
     letterSpacing: 0.6,
     marginLeft: 7,
-  },
-  unitText: {
-    letterSpacing: 0.6,
-    fontSize: hp(12),
   },
   labelList: {
     flexDirection: 'row',

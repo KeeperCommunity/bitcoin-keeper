@@ -10,7 +10,7 @@ import { CHANNEL_MESSAGE, EMIT_MODES, JOIN_CHANNEL } from 'src/services/channel/
 import { useDispatch } from 'react-redux';
 import { CommonActions, useNavigation, useRoute } from '@react-navigation/native';
 import { useAppSelector } from 'src/store/hooks';
-import { updatePSBTEnvelops } from 'src/store/reducers/send_and_receive';
+import { checkedSignerUpdate } from 'src/screens/SignTransaction/signerReceipt';
 import { captureError } from 'src/services/sentry';
 import { SerializedPSBTEnvelop } from 'src/services/wallets/interfaces';
 import useVault from 'src/hooks/useVault';
@@ -178,7 +178,7 @@ function SignWithChannel() {
         navgation.dispatch(CommonActions.goBack());
         return;
       }
-      dispatch(updatePSBTEnvelops({ signedSerializedPSBT, xfp: vaultKey.xfp }));
+      dispatch(checkedSignerUpdate({ signedSerializedPSBT, xfp: vaultKey.xfp }));
       navgation.dispatch(CommonActions.navigate({ name: 'SignTransactionScreen', merge: true }));
     } catch (error) {
       captureError(error);

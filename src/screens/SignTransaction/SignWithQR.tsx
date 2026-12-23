@@ -12,7 +12,7 @@ import { useDispatch } from 'react-redux';
 import { Psbt } from 'bitcoinjs-lib';
 import { captureError } from 'src/services/sentry';
 import { updateInputsForSeedSigner } from 'src/hardware/seedsigner';
-import { updatePSBTEnvelops } from 'src/store/reducers/send_and_receive';
+import { checkedSignerUpdate } from 'src/screens/SignTransaction/signerReceipt';
 import useVault from 'src/hooks/useVault';
 import { getTxHexFromKeystonePSBT } from 'src/hardware/keystone';
 import { updateKeyDetails } from 'src/store/sagaActions/wallets';
@@ -31,6 +31,8 @@ import WalletUtilities from 'src/services/wallets/operations/utils';
 import useToastMessage from 'src/hooks/useToastMessage';
 import ToastErrorIcon from 'src/assets/images/toast_error.svg';
 import { hp } from 'src/constants/responsive';
+import { useSigningDraft } from './useSigningDraft';
+
 const { width } = Dimensions.get('window');
 
 function SignWithQR() {
@@ -64,18 +66,22 @@ function SignWithQR() {
 
   const { bitcoinNetworkType } = useAppSelector((state) => state.settings);
 
+  const currentSigner = useSigningDraft(vaultId);
   const serializedPSBTEnvelop = isRemoteKey
     ? serializedPSBTEnvelopFromProps
-    : serializedPSBTEnvelops.filter((envelop) => vaultKey.xfp === envelop.xfp)[0];
-  const { serializedPSBT } = serializedPSBTEnvelop;
+    : serializedPSBTEnvelops?.find((envelop) => vaultKey.xfp === envelop.xfp);
+  const { serializedPSBT } = serializedPSBTEnvelop || {};
   const { activeVault } = useVault({ vaultId });
-  const isSingleSig = isRemoteKey ? !isMultisig : !activeVault.isMultiSig;
+  const isSingleSig = isRemoteKey ? !isMultisig : !activeVault?.isMultiSig;
   const { signer } = isRemoteKey
     ? { signer: signerMap[getKeyUID(vaultKey)] }
     : useSignerFromKey(vaultKey);
   const { showToast } = useToastMessage();
 
+  if (!isRemoteKey && (!activeVault || !serializedPSBT || !signer)) return null;
+
   const signTransaction = (signedSerializedPSBT) => {
+    if (!isRemoteKey && !currentSigner(vaultKey.xfp)) return;
     try {
       if (!isHexadecimal(signedSerializedPSBT)) {
         Psbt.fromBase64(signedSerializedPSBT); // will throw if not a psbt
@@ -96,15 +102,15 @@ function SignWithQR() {
             serializedPSBT,
             signedSerializedPSBT,
           });
-          dispatch(updatePSBTEnvelops({ signedSerializedPSBT: signedPsbt, xfp: vaultKey.xfp }));
+          dispatch(checkedSignerUpdate({ signedSerializedPSBT: signedPsbt, xfp: vaultKey.xfp }));
         } else if (signer.type === SignerType.KEYSTONE) {
           const tx = getTxHexFromKeystonePSBT(serializedPSBT, signedSerializedPSBT);
-          dispatch(updatePSBTEnvelops({ xfp: vaultKey.xfp, txHex: tx.toHex() }));
+          dispatch(checkedSignerUpdate({ xfp: vaultKey.xfp, txHex: tx.toHex() }));
         } else {
           if (isHexadecimal(signedSerializedPSBT)) {
-            dispatch(updatePSBTEnvelops({ xfp: vaultKey.xfp, txHex: signedSerializedPSBT }));
+            dispatch(checkedSignerUpdate({ xfp: vaultKey.xfp, txHex: signedSerializedPSBT }));
           } else {
-            dispatch(updatePSBTEnvelops({ xfp: vaultKey.xfp, signedSerializedPSBT }));
+            dispatch(checkedSignerUpdate({ xfp: vaultKey.xfp, signedSerializedPSBT }));
           }
         }
       } else {
@@ -133,7 +139,7 @@ function SignWithQR() {
           return;
         }
 
-        dispatch(updatePSBTEnvelops({ signedSerializedPSBT, xfp: vaultKey.xfp }));
+        dispatch(checkedSignerUpdate({ signedSerializedPSBT, xfp: vaultKey.xfp }));
         dispatch(
           updateKeyDetails(vaultKey, 'registered', {
             registered: true,

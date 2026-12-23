@@ -84,13 +84,18 @@ export const fetchExchangeRatesWatcher = createWatcher(
   FETCH_EXCHANGE_RATES
 );
 
-function* sendPhaseOneWorker({ payload }: SendPhaseOneAction) {
+type SendGuard = { isCurrent?: () => boolean; canSubmit?: () => boolean };
+
+function* sendPhaseOneWorker({ payload, isCurrent, onPrepared }: SendPhaseOneAction & SendGuard & {
+  onPrepared?: (success: boolean, message?: string) => void;
+}) {
   const { wallet, recipients, selectedUTXOs, miniscriptSelectedSatisfier } = payload;
   let averageTxFees: AverageTxFeesByNetwork = yield select((state) => state.network.averageTxFees);
   if (!averageTxFees) {
     averageTxFees = yield call(WalletOperations.calculateAverageTxFee);
     if (!averageTxFees) {
       console.log('Missing average TX fees...');
+      onPrepared?.(false);
       return;
     }
   }
@@ -98,6 +103,7 @@ function* sendPhaseOneWorker({ payload }: SendPhaseOneAction) {
   const averageTxFeeByNetwork = averageTxFees[wallet.networkType];
 
   try {
+    if (isCurrent && !isCurrent()) return;
     const { txRecipients, txPrerequisites } = yield call(
       WalletOperations.transferST1,
       wallet,
@@ -107,6 +113,7 @@ function* sendPhaseOneWorker({ payload }: SendPhaseOneAction) {
       miniscriptSelectedSatisfier
     );
 
+    if (isCurrent && !isCurrent()) return;
     if (!txPrerequisites) throw new Error('Send failed: unable to generate tx pre-requisite');
     yield put(
       sendPhaseOneExecuted({
@@ -118,25 +125,30 @@ function* sendPhaseOneWorker({ payload }: SendPhaseOneAction) {
       })
     );
   } catch (err) {
+    if (isCurrent && !isCurrent()) return;
     yield put(
       sendPhaseOneExecuted({
         successful: false,
         err: err.message,
       })
     );
+    onPrepared?.(false, err.message);
+    return;
   }
+  onPrepared?.(true);
 }
 
 export const sendPhaseOneWatcher = createWatcher(sendPhaseOneWorker, SEND_PHASE_ONE);
 
-function* sendPhaseTwoWorker({ payload, originAppId, originBackupAccountSession, originBackupWriteIntent }:
-  SendPhaseTwoAction & { originAppId?: string; originBackupAccountSession?: number; originBackupWriteIntent?: BackupWriteIntent }) {
-  if (!ELECTRUM_CLIENT.isClientConnected) {
-    ElectrumClient.resetCurrentPeerIndex();
-    yield call(connectToNodeWorker, {
-      originAppId, originBackupAccountSession, originBackupWriteIntent,
-    });
-  }
+function* sendPhaseTwoWorker({
+  payload, isCurrent, canSubmit, beginWalletBroadcast,
+  originAppId, originBackupAccountSession, originBackupWriteIntent,
+}: SendPhaseTwoAction & SendGuard & {
+  beginWalletBroadcast?: () => (txid?: string) => void;
+  originAppId?: string;
+  originBackupAccountSession?: number;
+  originBackupWriteIntent?: BackupWriteIntent;
+}) {
   const sendPhaseOneResults: SendPhaseOneExecutedPayload = yield select(
     (state) => state.sendAndReceive.sendPhaseOne
   );
@@ -156,7 +168,16 @@ function* sendPhaseTwoWorker({ payload, originAppId, originBackupAccountSession,
       .getCollection(RealmSchema.Signer)
       .forEach((signer) => (signerMap[getKeyUID(signer as Signer)] = signer));
   }
+  let walletSent = false;
   try {
+    if (!ELECTRUM_CLIENT.isClientConnected) {
+      ElectrumClient.resetCurrentPeerIndex();
+      yield call(connectToNodeWorker, {
+        originAppId, originBackupAccountSession, originBackupWriteIntent,
+      });
+    }
+    if (isCurrent && !isCurrent()) return;
+    if (canSubmit && !canSubmit()) throw new Error('SEND_REFRESH_REQUIRED');
     const { txid, serializedPSBTEnvelops, cachedTxid, finalOutputs, inputs } = yield call(
       WalletOperations.transferST2,
       wallet,
@@ -165,12 +186,16 @@ function* sendPhaseTwoWorker({ payload, originAppId, originBackupAccountSession,
       txnPriority,
       customTxPrerequisites,
       signerMap,
-      miniscriptTxElements
+      miniscriptTxElements,
+      canSubmit,
+      beginWalletBroadcast
     );
 
+    if (isCurrent && !isCurrent()) return;
     switch (wallet.entityKind) {
       case EntityKind.WALLET:
         if (!txid) throw new Error('Send failed: unable to generate txid');
+        walletSent = true;
         yield put(
           sendPhaseTwoExecuted({
             successful: true,
@@ -205,6 +230,7 @@ function* sendPhaseTwoWorker({ payload, originAppId, originBackupAccountSession,
       );
     }
   } catch (err) {
+    if (walletSent || (isCurrent && !isCurrent())) return;
     if ([ELECTRUM_NOT_CONNECTED_ERR, ELECTRUM_NOT_CONNECTED_ERR_TOR].includes(err?.message)) {
       yield put(setElectrumNotConnectedErr(err?.message));
     }
@@ -220,33 +246,46 @@ function* sendPhaseTwoWorker({ payload, originAppId, originBackupAccountSession,
 
 export const sendPhaseTwoWatcher = createWatcher(sendPhaseTwoWorker, SEND_PHASE_TWO);
 
-function* sendPhaseThreeWorker({ payload, originAppId, originBackupAccountSession, originBackupWriteIntent }:
-  SendPhaseThreeAction & { originAppId?: string; originBackupAccountSession?: number; originBackupWriteIntent?: BackupWriteIntent }) {
-  if (!ELECTRUM_CLIENT.isClientConnected) {
-    ElectrumClient.resetCurrentPeerIndex();
-    yield call(connectToNodeWorker, {
-      originAppId, originBackupAccountSession, originBackupWriteIntent,
-    });
-  }
-
-  const sendPhaseOneResults: SendPhaseOneExecutedPayload = yield select(
-    (state) => state.sendAndReceive.sendPhaseOne
-  );
-  const customSendPhaseOneResults = yield select(
-    (state) => state.sendAndReceive.customPrioritySendPhaseOne
-  );
-  const serializedPSBTEnvelops: SerializedPSBTEnvelop[] = yield select(
-    (state) => state.sendAndReceive.sendPhaseTwo.serializedPSBTEnvelops
-  );
-
-  const txPrerequisites = _.cloneDeep(idx(sendPhaseOneResults, (_) => _.outputs.txPrerequisites)); // cloning object(mutable) as reducer states are immutable
-  const customTxPrerequisites = _.cloneDeep(
-    idx(customSendPhaseOneResults, (_) => _.outputs.customTxPrerequisites)
-  );
-
-  const { wallet, txnPriority, miniscriptTxElements, note } = payload;
-
+function* sendPhaseThreeWorker({
+  payload, isCurrent, canSubmit, onSubmitting, onSettled,
+  originAppId, originBackupAccountSession, originBackupWriteIntent,
+}: SendPhaseThreeAction & SendGuard & {
+  originAppId?: string;
+  originBackupAccountSession?: number;
+  originBackupWriteIntent?: BackupWriteIntent;
+  onSubmitting?: () => void;
+  onSettled?: (txid?: string) => void;
+}) {
+  let completedTxid: string;
+  let settled = false;
   try {
+    if (!ELECTRUM_CLIENT.isClientConnected) {
+      ElectrumClient.resetCurrentPeerIndex();
+      yield call(connectToNodeWorker, {
+        originAppId, originBackupAccountSession, originBackupWriteIntent,
+      });
+    }
+
+    const sendPhaseOneResults: SendPhaseOneExecutedPayload = yield select(
+      (state) => state.sendAndReceive.sendPhaseOne
+    );
+    const customSendPhaseOneResults = yield select(
+      (state) => state.sendAndReceive.customPrioritySendPhaseOne
+    );
+    const serializedPSBTEnvelops: SerializedPSBTEnvelop[] = yield select(
+      (state) => state.sendAndReceive.sendPhaseTwo.serializedPSBTEnvelops
+    );
+
+    const txPrerequisites = _.cloneDeep(idx(sendPhaseOneResults, (_) => _.outputs.txPrerequisites)); // cloning object(mutable) as reducer states are immutable
+    const customTxPrerequisites = _.cloneDeep(
+      idx(customSendPhaseOneResults, (_) => _.outputs.customTxPrerequisites)
+    );
+
+    const { wallet, txnPriority, miniscriptTxElements, note } = payload;
+
+    if (isCurrent && !isCurrent()) return;
+    if (!ELECTRUM_CLIENT.isClientConnected) throw new Error(ELECTRUM_NOT_CONNECTED_ERR);
+    if (canSubmit && !canSubmit()) throw new Error('SEND_REFRESH_REQUIRED');
     let txHex;
     for (const serializedPSBTEnvelop of serializedPSBTEnvelops) {
       if (serializedPSBTEnvelop.txHex) {
@@ -262,9 +301,18 @@ function* sendPhaseThreeWorker({ payload, originAppId, originBackupAccountSessio
       txnPriority,
       customTxPrerequisites,
       txHex,
-      miniscriptTxElements
+      miniscriptTxElements,
+      () => {
+        // Finalization and connection checks can fail without submitting anything.
+        if ((isCurrent && !isCurrent()) || (canSubmit && !canSubmit())) {
+          throw new Error('SEND_REFRESH_REQUIRED');
+        }
+        onSubmitting?.();
+      }
     );
 
+    if (isCurrent && !isCurrent()) return;
+    completedTxid = txid;
     if (!txid) throw new Error('Send failed: unable to generate txid using the signed PSBT');
 
     yield put(
@@ -274,6 +322,9 @@ function* sendPhaseThreeWorker({ payload, originAppId, originBackupAccountSessio
       })
     );
 
+    // Optional label work may outlive the broadcast screen.
+    settled = true;
+    onSettled?.(txid);
     if (note || finalOutputs) {
       yield call(
         handleChangeOutputLabels, finalOutputs, inputs, wallet, txid,
@@ -281,6 +332,8 @@ function* sendPhaseThreeWorker({ payload, originAppId, originBackupAccountSessio
       );
     }
   } catch (err) {
+    // A label failure cannot undo a successful transfer.
+    if (completedTxid || (isCurrent && !isCurrent())) return;
     if ([ELECTRUM_NOT_CONNECTED_ERR, ELECTRUM_NOT_CONNECTED_ERR_TOR].includes(err?.message)) {
       yield put(setElectrumNotConnectedErr(err?.message));
     }
@@ -288,9 +341,11 @@ function* sendPhaseThreeWorker({ payload, originAppId, originBackupAccountSessio
     yield put(
       sendPhaseThreeExecuted({
         successful: false,
-        err: err.message,
+        err: err?.message,
       })
     );
+  } finally {
+    if (!settled) onSettled?.(completedTxid);
   }
 }
 

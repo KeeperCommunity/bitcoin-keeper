@@ -21,6 +21,7 @@ import {
   customPrioritySendPhaseOneStatusReset,
   sendPhaseTwoReset,
 } from 'src/store/reducers/send_and_receive';
+import { store } from 'src/store/store';
 import { useAppSelector } from 'src/store/hooks';
 import { useDispatch } from 'react-redux';
 import KeeperModal from 'src/components/KeeperModal';
@@ -69,6 +70,10 @@ import useExchangeRates from 'src/hooks/useExchangeRates';
 import Relay from 'src/services/backend/Relay';
 import { captureBackupWriteIntent, currentBackupAccountSession } from 'src/services/backup/transport';
 
+import { matchesConfirmation } from '../SignTransaction/signerReceipt';
+import { reviewInputs, reviewPriority, sendError, showPrioritySelector } from './sendReview';
+import { useSendRefresh } from './useSendRefresh';
+
 export interface SendConfirmationRouteParams {
   sender: Wallet | Vault;
   internalRecipients: (Wallet | Vault)[];
@@ -96,6 +101,16 @@ export enum ASSISTED_VAULT_ENTITIES {
   AK1 = 'AK1',
   AK2 = 'AK2',
 }
+
+// A new phase-one preparation gets its own review. Remounting, changing
+// priority or refocusing the same preparation never authorizes a second send.
+type WalletOutcome = { walletKey: string; txid?: string; tipRequested?: boolean };
+const walletOutcomes = new WeakMap<object, WalletOutcome>();
+const pendingWallets = new Set<string>();
+const walletReviewKey = (appId: string, sender: Wallet | Vault) =>
+  sender?.entityKind === EntityKind.WALLET
+    ? JSON.stringify([appId, sender.networkType, sender.id])
+    : null;
 
 function SendConfirmation({ route }) {
   const { colorMode } = useColorMode();
@@ -154,7 +169,7 @@ function SendConfirmation({ route }) {
 
   const isDarkMode = colorMode === 'dark';
   const [visibleModal, setVisibleModal] = useState(false);
-  const [confirmPassVisible, setConfirmPassVisible] = useState(false);
+  const [approval, setApproval] = useState<() => void>(null);
   const [transPriorityModalVisible, setTransPriorityModalVisible] = useState(false);
   const [highFeeAlertVisible, setHighFeeAlertVisible] = useState(false);
   const [amountChangedAlertVisible, setAmountChangedAlertVisible] = useState(false);
@@ -170,22 +185,20 @@ function SendConfirmation({ route }) {
     (state) => state.sendAndReceive.sendPhaseTwo.serializedPSBTEnvelops
   );
 
+  const phaseTwo = useAppSelector((state) => state.sendAndReceive.sendPhaseTwo);
   const {
     txid: walletSendSuccessful,
     hasFailed: sendPhaseTwoFailed,
     failedErrorMessage: failedSendPhaseTwoErrorMessage,
     cachedTxid, // generated for new transactions as well(in case they get cached)
     cachedTxPriority,
-  } = useAppSelector((state) => state.sendAndReceive.sendPhaseTwo);
+  } = phaseTwo;
   const cachedTxn = useAppSelector((state) => state.cachedTxn);
   const delayedTransactions = useAppSelector((state) => state.storage.delayedTransactions) || {};
   const snapshot: cachedTxSnapshot = cachedTxn.snapshots[cachedTxid];
   const isCachedTransaction = !!snapshot;
-  const cachedTxPrerequisites = idx(snapshot, (_) => _.state.sendPhaseOne.outputs.txPrerequisites);
   const [transactionPriority, setTransactionPriority] = useState(
-    isCachedTransaction
-      ? cachedTxPriority || TxPriority.LOW
-      : initialTransactionPriority || TxPriority.LOW
+    reviewPriority(isCachedTransaction, cachedTxPriority, initialTransactionPriority)
   );
   const [usualFee, setUsualFee] = useState(0);
   const [topText, setTopText] = useState('');
@@ -196,28 +209,17 @@ function SendConfirmation({ route }) {
   const [otp, setOtp] = useState('');
   const { bitcoinNetworkType } = useAppSelector((state) => state.settings);
 
-  const [amounts, setAmounts] = useState(
-    isCachedTransaction
-      ? originalAmounts
-      : (
-          txRecipientsOptions?.[transactionPriority] ||
-          customTxRecipientsOptions?.[transactionPriority]
-        )?.map((recipient) => recipient.amount)
+  // A cached Send Max can have a different final amount after a priority change.
+  const reviewedRecipients = txRecipientsOptions?.[transactionPriority] ||
+    customTxRecipientsOptions?.[transactionPriority];
+  const amounts = React.useMemo(
+    () => reviewedRecipients?.map((recipient) => recipient.amount) ||
+      (isCachedTransaction ? originalAmounts : []),
+    [reviewedRecipients, isCachedTransaction, originalAmounts]
   );
 
   const [customEstBlocks, setCustomEstBlocks] = useState(0);
   const [estimationSign, setEstimationSign] = useState('≈');
-
-  useEffect(() => {
-    if (!isCachedTransaction) {
-      setAmounts(
-        (
-          txRecipientsOptions?.[transactionPriority] ||
-          customTxRecipientsOptions?.[transactionPriority]
-        )?.map((recipient) => recipient.amount)
-      );
-    }
-  }, [txRecipientsOptions, customTxRecipientsOptions, transactionPriority]);
 
   function checkUsualFee(data: any[]) {
     if (data.length === 0) {
@@ -294,69 +296,129 @@ function SendConfirmation({ route }) {
 
   const [inProgress, setProgress] = useState(false);
 
-  const onProceed = () => {
-    setProgress(true);
+  const refresh = useSendRefresh(sender, selectedUTXOs, transactionPriority, isDonation,
+    isCachedTransaction ? 'cached' : 'new', { addresses, amounts, edit: originalAmounts });
+  const preparation = useAppSelector((state) => state.sendAndReceive.sendPhaseOne);
+  const walletKey = walletReviewKey(originAppId, sender);
+  // A refresh begun during a pending payment may predate its acceptance.
+  const openedDuringSend = useRef(pendingWallets.has(walletKey)).current;
+  const matchesPayment = () => {
+    const draft = store.getState().sendAndReceive;
+    return (
+      draft.sendPhaseTwo === phaseTwo &&
+      matchesConfirmation(draft, transactionPriority, { addresses, amounts }, sender.id, bitcoinNetworkType)
+    );
   };
+  const canReview = () => {
+    if (isCachedTransaction && !matchesPayment()) {
+      showToast(errorText.sendReviewRequired, <ToastErrorIcon />);
+      return false;
+    }
+    const outcome = walletOutcomes.get(preparation);
+    if (walletKey && (openedDuringSend || pendingWallets.has(walletKey) || outcome)) {
+      if (refresh.ownsAttempt()) {
+        showToast(
+          outcome?.walletKey === walletKey && outcome?.txid
+            ? walletTranslations.transactionBroadcasted
+            : errorText.walletSendUncertain
+        );
+      }
+      return false;
+    }
+    return refresh.check();
+  };
+  const submission = useRef<object>(null);
+  const approvalToken = useRef<object>(null);
+  const cancelApproval = () => {
+    approvalToken.current = null;
+    setApproval(null);
+  };
+  const priorityRef = useRef(transactionPriority);
+  priorityRef.current = transactionPriority;
 
   useEffect(() => {
+    submission.current = null;
+    cancelApproval();
+    setProgress(false);
+  }, [refresh.revision]);
+
+  const onProceed = async () => {
+    if (submission.current || priorityRef.current !== transactionPriority || !canReview()) return;
     if (isCachedTransaction) {
-      // case: cached transaction; do not reset sendPhase as we already have phase two set via cache
-    } else {
-      // case: new transaction
-
-      if (inProgress) {
-        if (
-          sender.entityKind === EntityKind.VAULT &&
-          (sender as Vault).scheme.multisigScriptType === MultisigScriptType.MINISCRIPT_MULTISIG
-        ) {
-          if (!miniscriptSelectedSatisfier) {
-            showToast(errorText.invalidPhase, <ToastErrorIcon />);
-            return;
-          }
-        }
-
-        const originBackupAccountSession = currentBackupAccountSession();
-        const originBackupWriteIntent = originAppId
-          ? captureBackupWriteIntent(originAppId)
-          : undefined;
-        WalletUtilities.fetchCurrentBlockHeight()
-          .then(({ currentBlockHeight }) => {
-            setTimeout(() => {
-              dispatch(sendPhaseTwoReset());
-              dispatch({
-                ...sendPhaseTwo({
-                  wallet: sender,
-                  currentBlockHeight,
-                  txnPriority: transactionPriority,
-                  miniscriptTxElements: {
-                    selectedPhase: miniscriptSelectedSatisfier?.selectedPhase.id,
-                    selectedPaths: miniscriptSelectedSatisfier?.selectedPaths.map(
-                      (path) => path.id
-                    ),
-                  },
-                  note,
-                }, originAppId),
-                originBackupAccountSession,
-                originBackupWriteIntent,
-              });
-            }, 200);
-          })
-          .catch(() => showToast(errorText.failedToFetchCurrentBlock, <ToastErrorIcon />));
-      }
+      setProgress(true);
+      return;
     }
-  }, [inProgress]);
+    if (sender.entityKind === EntityKind.VAULT &&
+        (sender as Vault).scheme.multisigScriptType === MultisigScriptType.MINISCRIPT_MULTISIG &&
+        !miniscriptSelectedSatisfier) {
+      showToast(errorText.invalidPhase, <ToastErrorIcon />);
+      return;
+    }
+
+    const token = {};
+    submission.current = token;
+    let submitted = false;
+    const isCurrent = () => submitted
+      ? refresh.sameOwner() && store.getState().sendAndReceive.sendPhaseOne === preparation
+      : submission.current === token && refresh.ownsAttempt();
+    const canSubmit = () => isCurrent() && priorityRef.current === transactionPriority &&
+      refresh.check(false, false);
+    const beginWalletBroadcast = () => {
+      if (!canSubmit() || pendingWallets.has(walletKey) || walletOutcomes.has(preparation))
+        throw new Error('SEND_REFRESH_REQUIRED');
+      submitted = true;
+      pendingWallets.add(walletKey);
+      const outcome: WalletOutcome = { walletKey };
+      walletOutcomes.set(preparation, outcome);
+      return (txid?: string) => {
+        outcome.txid = txid;
+        pendingWallets.delete(walletKey);
+      };
+    };
+    const originBackupAccountSession = currentBackupAccountSession();
+    const originBackupWriteIntent = originAppId ? captureBackupWriteIntent(originAppId) : undefined;
+    dispatch(sendPhaseTwoReset());
+    setProgress(true);
+    try {
+      const { currentBlockHeight } = await WalletUtilities.fetchCurrentBlockHeight();
+      if (!isCurrent()) return;
+      if (!canSubmit()) {
+        submission.current = null;
+        setProgress(false);
+        refresh.check();
+        return;
+      }
+      dispatch({
+        ...sendPhaseTwo({
+          wallet: sender,
+          currentBlockHeight,
+          txnPriority: transactionPriority,
+          miniscriptTxElements: {
+            selectedPhase: miniscriptSelectedSatisfier?.selectedPhase.id,
+            selectedPaths: miniscriptSelectedSatisfier?.selectedPaths.map((path) => path.id),
+          },
+          note,
+        }, originAppId),
+        isCurrent,
+        canSubmit,
+        beginWalletBroadcast,
+        originBackupAccountSession,
+        originBackupWriteIntent,
+      });
+    } catch {
+      if (!isCurrent()) return;
+      submission.current = null;
+      setProgress(false);
+      showToast(errorText.failedToFetchCurrentBlock, <ToastErrorIcon />);
+    }
+  };
 
   const { activeVault: currentSender } = useVault({ vaultId: sender?.id }); // current state of vault
 
   const validateUTXOsForCachedTxn = () => {
     // perform UTXO validation for cached transaction
 
-    if (!cachedTxPrerequisites) return false;
-
-    const cachedInputUTXOs: InputUTXOs[] = idx(
-      cachedTxPrerequisites,
-      (_) => _[transactionPriority].inputs
-    );
+    const cachedInputUTXOs = reviewInputs(snapshot.state, transactionPriority);
     if (!cachedInputUTXOs) return false;
 
     const confirmedUTXOs: InputUTXOs[] = idx(currentSender, (_) => _.specs.confirmedUTXOs) || [];
@@ -434,7 +496,13 @@ function SendConfirmation({ route }) {
   };
 
   useEffect(() => {
-    if (serializedPSBTEnvelops && serializedPSBTEnvelops.length && inProgress) {
+    if (serializedPSBTEnvelops?.length && inProgress && refresh.ownsAttempt()) {
+      if (!matchesPayment()) {
+        submission.current = null;
+        setProgress(false);
+        showToast(errorText.sendReviewRequired, <ToastErrorIcon />);
+        return;
+      }
       if (isCachedTransaction) {
         // perform UTXO validation for cached transaction
         const isValid = validateUTXOsForCachedTxn();
@@ -445,13 +513,18 @@ function SendConfirmation({ route }) {
         }
       }
 
+      if (!refresh.bindSigningDraft()) {
+        submission.current = null;
+        setProgress(false);
+        return;
+      }
       navigation.dispatch(
         CommonActions.navigate('SignTransactionScreen', {
           isMoveAllFunds,
           note,
           vaultId: sender?.id,
           sender,
-          sendConfirmationRouteParams: route.params,
+          sendConfirmationRouteParams: { ...route.params, amounts, transactionPriority },
           miniscriptTxElements: {
             selectedPhase: miniscriptSelectedSatisfier?.selectedPhase.id,
             selectedPaths: miniscriptSelectedSatisfier?.selectedPaths.map((path) => path.id),
@@ -540,22 +613,34 @@ function SendConfirmation({ route }) {
     }
   };
 
+  const displayed = useRef<string>(null);
   useEffect(() => {
-    if (walletSendSuccessful) {
-      if (tipMessage.length) createZendeskTipTicket();
-      else {
+    const outcome = walletOutcomes.get(preparation);
+    if (walletSendSuccessful && outcome?.walletKey === walletKey && outcome?.txid === walletSendSuccessful &&
+        displayed.current !== walletSendSuccessful && refresh.ownsAttempt()) {
+      displayed.current = walletSendSuccessful;
+      if (tipMessage.length && !outcome.tipRequested) {
+        outcome.tipRequested = true;
+        createZendeskTipTicket();
+      } else {
         setProgress(false);
         setVisibleModal(true);
       }
     }
-  }, [walletSendSuccessful]);
+  }, [walletSendSuccessful, isFocused, refresh.attempt]);
 
   useEffect(() => {
-    if (sendPhaseTwoFailed) setProgress(false);
-    if (failedSendPhaseTwoErrorMessage) {
-      showToast(`${errorText.failedToSendTransaction} ${failedSendPhaseTwoErrorMessage}`);
+    if (!refresh.ownsAttempt()) return;
+    if (sendPhaseTwoFailed) {
+      submission.current = null;
+      setProgress(false);
     }
-  }, [sendPhaseTwoFailed]);
+    if (sendPhaseTwoFailed && walletOutcomes.has(preparation)) {
+      showToast(errorText.walletSendUncertain);
+    } else if (failedSendPhaseTwoErrorMessage) {
+      showToast(sendError(`${errorText.failedToSendTransaction} ${failedSendPhaseTwoErrorMessage}`, errorText.sendSyncFailed));
+    }
+  }, [phaseTwo]);
 
   const createZendeskTipTicket = async () => {
     await Relay.createZendeskTicket({
@@ -697,11 +782,11 @@ function SendConfirmation({ route }) {
               />,
             ])}
 
-            {!isDonation && (
+            {showPrioritySelector(isDonation) && (
               <TouchableOpacity
                 testID="btn_transactionPriority"
-                onPress={() => setTransPriorityModalVisible(true)}
-                disabled={isCachedTransaction} // disable change priority for AutoTransfers
+                onPress={() => { if (refresh.check()) setTransPriorityModalVisible(true); }}
+                disabled={isCachedTransaction || inProgress || !!approval}
               >
                 <TransactionPriorityDetails
                   disabled={isCachedTransaction}
@@ -780,13 +865,25 @@ function SendConfirmation({ route }) {
           secondaryText={isCachedTransaction ? common.discard : common.cancel}
           secondaryCallback={() => {
             if (isCachedTransaction) discardCachedTransaction();
-            else navigation.goBack();
+            else {
+              submission.current = null;
+              cancelApproval();
+              navigation.goBack();
+            }
           }}
           primaryCallback={() => {
+            if (approval || inProgress || submission.current || !canReview()) return;
             dispatch(credsAuthenticated(false));
-            setConfirmPassVisible(true);
+            const token = {};
+            approvalToken.current = token;
+            setApproval(() => () => {
+              if (approvalToken.current !== token) return;
+              cancelApproval();
+              onProceed();
+            });
           }}
-          primaryLoading={inProgress}
+          primaryLoading={inProgress || refresh.pending}
+          primaryDisable={refresh.pending || inProgress}
         />
       </Box>
       <KeeperModal
@@ -817,8 +914,8 @@ function SendConfirmation({ route }) {
         )}
       />
       <KeeperModal
-        visible={confirmPassVisible}
-        close={() => setConfirmPassVisible(false)}
+        visible={!!approval}
+        close={cancelApproval}
         title={walletTranslations.confirmPassTitle}
         subTitleWidth={wp(240)}
         subTitle=""
@@ -828,10 +925,8 @@ function SendConfirmation({ route }) {
         Content={() => (
           <PasscodeVerifyModal
             useBiometrics
-            close={() => {
-              setConfirmPassVisible(false);
-            }}
-            onSuccess={onProceed}
+            close={cancelApproval}
+            onSuccess={approval}
           />
         )}
       />

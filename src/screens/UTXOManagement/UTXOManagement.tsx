@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState, useContext } from 'react';
+import React, { useLayoutEffect, useEffect, useMemo, useRef, useState, useContext } from 'react';
 import ScreenWrapper from 'src/components/ScreenWrapper';
 import UTXOList from 'src/components/UTXOsComponents/UTXOList';
 import NoTransactionIcon from 'src/assets/images/no_transaction_icon.svg';
@@ -8,6 +8,7 @@ import { hp, wp } from 'src/constants/responsive';
 import { useAppDispatch, useAppSelector } from 'src/store/hooks';
 import { StyleSheet } from 'react-native';
 import UTXOSelectionTotal from 'src/components/UTXOsComponents/UTXOSelectionTotal';
+import { Wallet } from 'src/services/wallets/interfaces/wallet';
 import { Vault } from 'src/services/wallets/interfaces/vault';
 import { UTXO } from 'src/services/wallets/interfaces';
 import { EntityKind, NetworkType, TxPriority, VaultType } from 'src/services/wallets/enums';
@@ -42,18 +43,32 @@ import {
   formatDonateDustSummary,
   getDonateDustSummaryMeta,
 } from 'src/screens/UTXOManagement/donationDisclosure';
+import { currentBackupAccountSession } from 'src/services/backup/transport';
+import useCoinSelection, { coinOwner, selectionKey, SelectionContext } from './useCoinSelection';
 
 const KEEPER_DONATION_ADDRESS_MAINNET = 'bc1qyqequr0824nwf7snzvq5gqsr6xscn62e3ttm06';
 const KEEPER_DONATION_ADDRESS_TESTNET = '2N1TSArdd2pt9RoqE3LXY55ixpRE9e5aot8';
+
+const vaultEmptyIcon = <ThemedSvg name="NoTransactionIcon" />;
 
 function Footer({
   utxos,
   wallet,
   setEnableSelection,
+  finishSelection,
   enableSelection,
   selectedUTXOs,
   doNotSpendUTXOs,
   onDonateDust,
+}: {
+  utxos: UTXO[];
+  wallet: Wallet | Vault;
+  finishSelection: () => boolean;
+  setEnableSelection: (enabled: boolean) => void;
+  enableSelection: boolean;
+  selectedUTXOs: UTXO[];
+  doNotSpendUTXOs: UTXO[];
+  onDonateDust: () => void;
 }) {
   const navigation = useNavigation();
   const { showToast } = useToastMessage();
@@ -61,39 +76,95 @@ function Footer({
   const { translations } = useContext(LocalizationContext);
   const { common } = translations;
 
+  // The selector delays callbacks. Keep the same attempt across height updates,
+  // but never let a canceled sheet complete a later selection.
+  const scope = JSON.stringify([
+    wallet.id,
+    wallet.networkType,
+    wallet.type,
+    // Clearing a restriction can keep the same outpoint selected.
+    selectedUTXOs.map((coin) => [
+      coin.txId,
+      coin.vout,
+      coin.value,
+      coin.address,
+      coin.spendability === 'doNotSpend',
+      !!coin.isManualOverride,
+      coin.dustReason,
+    ]),
+  ]);
+  const [path, setPath] = useState({ scope: '', key: 0 });
+  const activePath = useRef<typeof path>(null);
+  if (path.scope && path.scope !== scope) {
+    // Discard any child modal state or pending phase transition.
+    setPath({ scope: '', key: path.key + 1 });
+  }
+  const finishPath = () => {
+    if (!path.scope || activePath.current !== path) return false;
+    activePath.current = null;
+    setPath({ scope: '', key: path.key });
+    return true;
+  };
+  const send = useRef<(satisfier?: unknown) => void>(null);
+  useLayoutEffect(() => {
+    if (selectedUTXOs.length) {
+      send.current = (satisfier) => {
+        send.current = null;
+        if (!finishSelection()) return;
+        navigation.dispatch(
+          CommonActions.navigate('Send', {
+            sender: wallet,
+            selectedUTXOs,
+            ...(satisfier && { miniscriptSelectedSatisfier: satisfier }),
+          })
+        );
+      };
+    }
+    return () => {
+      send.current = null;
+    };
+  }, [navigation, wallet, selectedUTXOs, finishSelection]);
+
+  // Open only after the selector has received this attempt's callbacks.
+  useLayoutEffect(() => {
+    activePath.current = path;
+    if (path.scope) {
+      miniscriptPathSelectorRef.current?.selectVaultSpendingPaths()?.catch((err) => {
+        if (finishPath()) showToast(err?.message || err);
+      });
+    }
+    return () => {
+      activePath.current = null;
+    };
+  }, [path, enableSelection]);
+
   return enableSelection ? (
     <>
       <FinalizeFooter
         setEnableSelection={setEnableSelection}
         secondaryText={common.cancel}
         footerCallback={() => {
-          if (
-            wallet.entityKind === EntityKind.VAULT &&
-            (wallet as Vault).type === VaultType.MINISCRIPT
-          ) {
-            miniscriptPathSelectorRef.current?.selectVaultSpendingPaths();
+          if (wallet.entityKind === EntityKind.VAULT && wallet.type === VaultType.MINISCRIPT) {
+            if (send.current && activePath.current === path && !path.scope) {
+              setPath({ scope, key: path.key });
+            }
           } else {
-            setEnableSelection(false);
-            navigation.dispatch(CommonActions.navigate('Send', { sender: wallet, selectedUTXOs }));
+            send.current?.();
           }
         }}
         selectedUTXOs={selectedUTXOs}
       />
       <MiniscriptPathSelector
+        key={path.key}
         ref={miniscriptPathSelectorRef}
-        vault={wallet}
+        vault={wallet as Vault}
         onPathSelected={(satisfier) => {
-          setEnableSelection(false);
-          navigation.dispatch(
-            CommonActions.navigate('Send', {
-              sender: wallet,
-              selectedUTXOs,
-              miniscriptSelectedSatisfier: satisfier,
-            })
-          );
+          if (finishPath()) send.current?.(satisfier);
         }}
-        onError={(err) => showToast(err)}
-        onCancel={() => setEnableSelection(true)}
+        onError={(err) => {
+          if (activePath.current === path && (!path.scope || finishPath())) showToast(err);
+        }}
+        onCancel={finishPath}
       />
     </>
   ) : (
@@ -109,20 +180,33 @@ function Footer({
 }
 type ScreenProps = NativeStackScreenProps<AppStackParams, 'UTXOManagement'>;
 function UTXOManagement({ route }: ScreenProps) {
+  const dispatch = useAppDispatch();
+  useEffect(
+    () => () => {
+      dispatch(resetSyncing());
+    },
+    []
+  );
+
+  const { data, vaultId } = route.params;
+  return vaultId ? <VaultCoins id={vaultId} /> : <WalletCoins id={data.id} />;
+}
+
+function WalletCoins({ id }: { id: string }) {
+  const wallet = useWallets({ walletIds: [id] }).wallets[0];
+  return wallet ? <ManageCoins key={id} wallet={wallet} /> : null;
+}
+
+function VaultCoins({ id }: { id: string }) {
+  const { activeVault } = useVault({ vaultId: id });
+  return activeVault ? <ManageCoins key={id} wallet={activeVault} /> : null;
+}
+
+function ManageCoins({ wallet }: { wallet: Wallet | Vault }) {
   const { colorMode } = useColorMode();
   const dispatch = useAppDispatch();
   const navigation = useNavigation();
-  const { data, routeName, vaultId = '' } = route.params || {};
-  const [enableSelection, _setEnableSelection] = useState(false);
-  const [selectionTotal, setSelectionTotal] = useState(0);
-  const [selectedUTXOMap, setSelectedUTXOMap] = useState({});
-  const { id } = data;
-  const wallet = vaultId
-    ? useVault({ vaultId }).activeVault
-    : useWallets({ walletIds: [id] }).wallets[0];
-  const [selectedUTXOs, setSelectedUTXOs] = useState([]);
-  const { walletSyncing } = useAppSelector((state) => state.wallet);
-  const syncing = walletSyncing && wallet ? !!walletSyncing[wallet.id] : false;
+  const syncing = useAppSelector((state) => !!state.wallet.walletSyncing?.[wallet.id]);
   const { translations } = useContext(LocalizationContext);
   const { common, wallet: walletTranslation } = translations;
   const { showToast } = useToastMessage();
@@ -138,39 +222,38 @@ function UTXOManagement({ route }: ScreenProps) {
   const [isCheckingDonation, setIsCheckingDonation] = useState(false);
   const [pendingDonationAmount, setPendingDonationAmount] = useState(0);
   const isExecutingDonation = useRef(false);
-  useEffect(
-    () => () => {
-      dispatch(resetSyncing());
-    },
-    []
-  );
 
   useEffect(() => {
-    if (!walletSyncing[wallet.id]) {
+    if (!syncing) {
       dispatch(refreshWallets([wallet], { hardRefresh: true }));
     }
   }, []);
 
   const utxos = useMemo(
-    () =>
-      wallet
-        ? [
-            ...(wallet.specs.confirmedUTXOs?.map((utxo) => ({
-              ...utxo,
-              confirmed: true,
-            })) ?? []),
-            ...(wallet.specs.unconfirmedUTXOs?.map((utxo) => ({
-              ...utxo,
-              confirmed: false,
-            })) ?? []),
-          ]
-        : [],
+    () => [
+      ...(wallet.specs.confirmedUTXOs ?? []).map((coin) => ({ ...coin, confirmed: true })),
+      ...(wallet.specs.unconfirmedUTXOs ?? []).map((coin) => ({ ...coin, confirmed: false })),
+    ],
     [wallet]
   );
-
-  const doNotSpendUTXOs: UTXO[] = (utxos ?? []).filter(
-    (u) => u.spendability === 'doNotSpend'
+  const appId = useAppSelector((state) => state.storage.appId);
+  const owner = coinOwner(wallet, appId, bitcoinNetworkType, currentBackupAccountSession());
+  const controls = useCoinSelection(utxos, owner);
+  const { selectedUTXOs, selectionTotal, setEnableSelection } = controls;
+  const enableSelection = !!controls.selection;
+  const doNotSpendUTXOs = useMemo(
+    () => utxos.filter((coin) => coin.spendability === 'doNotSpend'),
+    [utxos]
   );
+
+  // Never substitute a newly restricted coin while the donation fee or
+  // preparation is pending.
+  const donationKey = useMemo(() => selectionKey(doNotSpendUTXOs), [doNotSpendUTXOs]);
+  useLayoutEffect(() => {
+    isExecutingDonation.current = false;
+    setIsCheckingDonation(false);
+    setDonationSheetVisible(false);
+  }, [owner, donationKey]);
 
   const { coinCount, totalSatsBeforeFees, hasManualDoNotSpendCoins } = useMemo(
     () => getDonateDustSummaryMeta(doNotSpendUTXOs),
@@ -200,19 +283,6 @@ function UTXOManagement({ route }: ScreenProps) {
       })
     );
   };
-
-  useEffect(() => {
-    const selectedUtxos = utxos || [];
-    const selectedUTXOsFiltered = selectedUtxos.filter(
-      (utxo) => selectedUTXOMap[`${utxo.txId}${utxo.vout}`]
-    );
-    setSelectedUTXOs(selectedUTXOsFiltered);
-  }, [selectedUTXOMap, selectionTotal]);
-
-  const cleanUp = useCallback(() => {
-    setSelectedUTXOMap({});
-    setSelectionTotal(0);
-  }, []);
 
   // Eligibility check result handler
   useEffect(() => {
@@ -263,16 +333,6 @@ function UTXOManagement({ route }: ScreenProps) {
     }
   }, [sendPhaseOneState]);
 
-  const setEnableSelection = useCallback(
-    (value) => {
-      _setEnableSelection(value);
-      if (!value) {
-        cleanUp();
-      }
-    },
-    [cleanUp]
-  );
-
   return (
     <ScreenWrapper paddingHorizontal={0} backgroundcolor={`${colorMode}.primaryBackground`}>
       <ActivityIndicatorView visible={syncing} showLoader />
@@ -283,22 +343,19 @@ function UTXOManagement({ route }: ScreenProps) {
         {enableSelection ? (
           <UTXOSelectionTotal selectionTotal={selectionTotal} selectedUTXOs={selectedUTXOs} />
         ) : null}
-        <UTXOList
-          utxoState={utxos}
-          enableSelection={enableSelection}
-          setSelectionTotal={setSelectionTotal}
-          selectedUTXOMap={selectedUTXOMap}
-          setSelectedUTXOMap={setSelectedUTXOMap}
-          currentWallet={wallet}
-          emptyIcon={
-            routeName === 'Vault' ? <ThemedSvg name={'NoTransactionIcon'} /> : NoTransactionIcon
-          }
-        />
+        <SelectionContext.Provider value={controls}>
+          <UTXOList
+            utxoState={utxos}
+            currentWallet={wallet}
+            emptyIcon={wallet.entityKind === EntityKind.VAULT ? vaultEmptyIcon : NoTransactionIcon}
+          />
+        </SelectionContext.Provider>
         <Box marginTop={hp(15)}>
-          {utxos?.length ? (
+          {utxos.length || enableSelection ? (
             <Footer
               utxos={utxos}
               wallet={wallet}
+              finishSelection={controls.finishSelection}
               setEnableSelection={setEnableSelection}
               enableSelection={enableSelection}
               selectedUTXOs={selectedUTXOs}
@@ -333,10 +390,6 @@ function UTXOManagement({ route }: ScreenProps) {
   );
 }
 const styles = StyleSheet.create({
-  vaultInfoText: {
-    marginLeft: wp(3),
-    letterSpacing: 1.28,
-  },
   contentContainer: {
     flex: 1,
     marginTop: hp(10),

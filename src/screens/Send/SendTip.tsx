@@ -50,6 +50,7 @@ import { loadConciergeUser } from 'src/store/sagaActions/concierge';
 import ActivityIndicatorView from 'src/components/AppActivityIndicator/ActivityIndicatorView';
 import Fonts from 'src/constants/Fonts';
 import TipIllustration2 from 'src/assets/images/TipIllustration2.svg';
+import { useSendRefresh } from './useSendRefresh';
 
 const PRESET = [
   { id: 0, dollars: 10 },
@@ -76,7 +77,10 @@ export const SendTip = () => {
   const isDarkMode = colorMode === 'dark';
   const HexagonIconColor = ThemedColor({ name: 'HexagonIcon' });
   const [amountToSend, setAmountToSend] = useState<number | string>('');
-  const sendPhaseOneState = useAppSelector((state) => state.sendAndReceive.sendPhaseOne);
+  const refresh = useSendRefresh(selectedWallet, undefined, undefined, false, 'new', {
+    addresses: [tipAddress],
+    edit: amountToSend,
+  });
   const [showTimeLockModal, setShowTimeLockModal] = useState(false);
   const [timeUntilTimeLockExpires, setTimeUntilTimeLockExpires] = useState<string | null>(null);
   const [currentBlockHeight, setCurrentBlockHeight] = useState<number | null>(null);
@@ -178,20 +182,6 @@ export const SendTip = () => {
   }, [currentBlockHeight, selectedWallet, showToast]);
 
   useEffect(() => {
-    if (sendPhaseOneState.isSuccessful) {
-      if (amountToSend && amountToSend !== 0) {
-        navigateToNext();
-      } else {
-        dispatch(sendPhaseOneReset());
-      }
-    } else if (sendPhaseOneState.hasFailed) {
-      if (sendPhaseOneState.failedErrorMessage === 'Insufficient balance') {
-        showToast(errorText.insufficientBalance);
-      } else showToast(sendPhaseOneState.failedErrorMessage);
-    }
-  }, [sendPhaseOneState]);
-
-  useEffect(() => {
     if (allVaults.length) setSelectedWallet(allVaults[0]);
     else if (wallets.length) setSelectedWallet(wallets[0]);
   }, []);
@@ -266,6 +256,7 @@ export const SendTip = () => {
   };
 
   const executeSendPhaseOne = (miniscriptSelectedSatisfier = null) => {
+    if (!refresh.check() || refresh.submitting()) return;
     miniscriptSelectedSatisfierRef.current = miniscriptSelectedSatisfier;
     dispatch(sendPhaseOneReset());
     if (!amountToSend) {
@@ -279,13 +270,14 @@ export const SendTip = () => {
       name: '',
     });
 
-    dispatch(
+    refresh.prepare(
       sendPhaseOne({
         wallet: selectedWallet,
         recipients,
         selectedUTXOs: [],
         miniscriptSelectedSatisfier,
-      })
+      }),
+      navigateToNext
     );
   };
 
