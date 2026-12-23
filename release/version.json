@@ -5,14 +5,14 @@
   "baselines": {
     "android": {
       "applicationId": "io.hexawallet.bitcoinkeeper",
-      "verifiedAt": "2026-12-22T04:20:33Z",
+      "verifiedAt": "2026-12-23T04:34:56Z",
       "highestUploadedBuild": 630,
       "highestMarketingVersion": "2.6.7",
       "productionRelease": "630 (2.6.7)"
     },
     "ios": {
       "applicationId": "io.hexawallet.keeper",
-      "verifiedAt": "2026-12-22T04:20:33Z",
+      "verifiedAt": "2026-12-23T04:34:56Z",
       "highestUploadedBuild": 623,
       "highestMarketingVersion": "2.6.7",
       "productionRelease": "623 (2.6.7)"
