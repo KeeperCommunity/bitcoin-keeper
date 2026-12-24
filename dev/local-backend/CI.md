@@ -5,21 +5,42 @@
 The app's local backend workflow pins the public
 [Relay](https://github.com/KeeperCommunity/Relay) and
 [SigningServer](https://github.com/KeeperCommunity/SigningServer). It requires no
-private repository token or production credential. The default branch runs
-`Public backend setup` for the packaged adapter, bootstrap and disposable API
-checks. Earlier Linux backend runs failed while fetching the private Relay;
-those historical runs do not establish the result for this public pin.
-Code acceptance and releases remain maintainer decisions.
+private repository token or production credential. See the [pin history](VERIFICATION.md) for the scope of earlier runs.
 
-## Active checks
+## Active checks in v2.6.7
 
-The default branch's existing `Run Tests` workflow runs app tests. The new
-`Public backend setup` workflow runs a separate public SigningServer adapter
-fetch/install/compile/test job and full local backend bootstrap, API,
-persistence and network-boundary checks. Neither job uses hosted credentials.
-Pull requests are checked against their proposed merge with the target branch.
-The development branch's `Contributor checks` workflow additionally publishes
-app test coverage; its results are tracked with PR #7014.
+[CI](../../.github/workflows/test.yml) checks out the PR head or push SHA on
+its configured branches. A release tag alone does not trigger it. To mirror
+the JavaScript setup for Lint and Tests in a clean Linux checkout, use
+Node 22.23.4 and Yarn Classic 1.22.22 from the repository root.
+
+```sh
+node scripts/verify-node-runtime.cjs
+yarn install --frozen-lockfile --ignore-scripts --non-interactive
+node_modules/.bin/patch-package --error-on-fail
+git diff --exit-code HEAD -- package.json yarn.lock ios/Podfile.lock
+npm run lint
+npm run test
+```
+
+Report lint failures even though CI allows that step to fail. Jest alone
+does not cover the Tests job. It also runs Node checks, [Electrum transport
+checks](../../tests/electrum/README.md), recovery with a separately installed
+Realm N-API binding, version and release tests (Ruby 3.3.8), Android alignment,
+APK comparison and input tests. See the workflow for the full sequence.
+
+The public automatic backup job checks out Relay
+`838049e537e07eb646a2a0393eb969fba43d0739` for its historical fixture and
+uses Realm and disposable MongoDB. Keep it separate from the local backend
+lock and the private protected proof. The local Relay pin lacks
+`tests/support/automaticBackupHttpFixture.cjs`. See the [offline source
+checks](../../docs/r5-ci-raw-source-verification.md).
+
+[Public backend setup](../../.github/workflows/public-backend.yml) runs for
+matching path changes on sprint/main pushes and PRs, or by manual dispatch.
+Its default PR checkout uses the proposed merge. It tests the pinned
+SigningServer adapter separately from bootstrap, API, persistence and
+boundary checks. Record the actual tested SHA and job results.
 
 Where generated, Jest's LCOV measures only the
 Electrum/wallet directories listed in `jest.config.js`; this is not whole-app
@@ -29,9 +50,9 @@ clearance. Maintainers retain security review and acceptance responsibility.
 ## SonarCloud deferred on 26 September 2026
 
 The project owner chose to defer SonarCloud on the development branch. That job
-was removed from its active workflow; app tests and an LCOV artifact remain there. `sonar-project.properties` is
-retained for future restoration, including the report path and quality-gate wait
-setting. No analysis or quality-gate pass is claimed, and no threshold has been
+was removed from its active workflow. The v2.6.7 tree contains no
+`sonar-project.properties`. Check the workflow at the tested commit for
+current artifact handling. No analysis or quality-gate pass is claimed, and no threshold has been
 lowered. GitHub protection settings were not changed; if a required Sonar status
 blocks merging, a maintainer must reconcile that setting with this decision.
 

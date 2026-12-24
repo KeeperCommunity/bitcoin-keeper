@@ -21,17 +21,19 @@ test('infrastructure imports without app fixtures; actual fixture start still fa
     }
     assert.equal(fs.existsSync(path.join(temporary, 'tests')), false);
     const probe = `
+      import { createRequire } from 'node:module';
+      const require = createRequire(import.meta.url);
       const assert = require('node:assert/strict');
       for (const name of ['release_acceptance', 'release_evidence', 'native_phase_receipts'])
         require('./.github/native/' + name + '.cjs');
       const fixture = require('./.github/native/r52_trust_ui_fixture.cjs');
       assert.equal(typeof fixture.verifyStage, 'function');
       assert.equal(fixture.STAGES.length, 9);
-      assert.rejects(fixture.createFixture('IOS', 0), error =>
-        error.code === 'MODULE_NOT_FOUND' && error.message.includes('tests/electrum/fixtures.cjs'))
-        .catch(() => { process.exitCode = 1; });
+      // Top-level await makes an unsettled fixture promise a nonzero child exit.
+      await assert.rejects(fixture.createFixture('IOS', 0), error =>
+        error.code === 'MODULE_NOT_FOUND' && error.message.includes('tests/electrum/fixtures.cjs'));
     `;
-    execFileSync(process.execPath, ['-e', probe], { cwd: temporary, timeout: 10000,
+    execFileSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: temporary, timeout: 10000,
       env: { PATH: process.env.PATH, NODE_PATH: '', PYTHONPYCACHEPREFIX: '/dev/null', PYTHONDONTWRITEBYTECODE: '1' },
       stdio: ['ignore', 'pipe', 'pipe'] });
   } finally {

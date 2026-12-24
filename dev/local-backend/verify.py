@@ -14,7 +14,9 @@ import urllib.error
 import urllib.request
 import uuid
 
-from keeper import compose, settings
+from keeper import APP, compose, settings
+
+APP_VERSION = json.loads((APP / 'release/version.json').read_text())['version']
 
 
 def require(condition, description):
@@ -30,7 +32,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def request(port, path, data=None, expected=200):
     req = urllib.request.Request(f'http://127.0.0.1:{port}{path}',
         data=None if data is None else json.dumps(data).encode(),
-        headers={'Content-Type': 'application/json', 'appversion': '2.5.15',
+        headers={'Content-Type': 'application/json', 'appversion': APP_VERSION,
                  'os': 'ANDROID', 'HEXA-ID': 'keeper-local-only'})
     try:
         response = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open(req, timeout=20)
@@ -81,7 +83,7 @@ def backup_roundtrip(relay, fixture):
     require(snapshot.get('exists') is True and
             re.fullmatch(r'[a-f0-9]{64}', snapshot.get('revision', '')),
             'Created app backup snapshot unavailable')
-    replacement = {'appId': fixture, 'publicId': fixture, 'version': '2.6.3',
+    replacement = {'appId': fixture, 'publicId': fixture, 'version': APP_VERSION,
                    'expectedRevision': snapshot['revision'],
                    'walletObject': {'qa': 'synthetic-encrypted-wallet'},
                    'signersObject': {}, 'vaultObject': {}, 'nodes': [], 'labels': []}

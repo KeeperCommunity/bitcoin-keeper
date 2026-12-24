@@ -12,7 +12,7 @@ This repository is the **canonical home of Bitcoin Keeper** and is maintained as
 <a href="https://apps.apple.com/us/app/bitcoin-keeper/id1545535925">
   <img src="https://bitcoinkeeper.app/wp-content/uploads/2025/02/App-Store.svg" alt="Appstore" width="150" style="border: none; outline: none;"/>
 </a>
-<a href="https://github.com/bithyve/bitcoin-keeper/releases">
+<a href="https://github.com/KeeperCommunity/bitcoin-keeper/releases">
   <img src="https://github.com/bithyve/bitcoin-keeper/assets/50690016/67693cf0-a059-4391-8b48-a9d46a55e71c" alt="PGP_APK" width="150" style="border: none; outline: none;"/>
 </a>
 
@@ -36,8 +36,8 @@ The wallet is built so that users can always move their keys and funds elsewhere
 Before getting started, make sure you have a proper [React Native development environment](https://reactnative.dev/docs/environment-setup) on your machine
 
 To run or build Bitcoin Keeper locally, you will need:
-Node.js
-Yarn or npm
+Node.js 22.23.4 or a later stable Node 22 patch
+Yarn Classic 1.22.22
 Android Studio (for Android builds)
 Xcode (for iOS builds)
 Refer to platform-specific documentation for detailed setup requirements.
@@ -59,7 +59,7 @@ Refer to platform-specific documentation for detailed setup requirements.
    CocoaPods is an explicit iOS setup step; follow [CONTRIBUTING.md](CONTRIBUTING.md)
    after dependency installation.
    ```shell
-   yarn install
+   yarn install --frozen-lockfile --non-interactive
    ```
 
 ## Contributing and local backends
@@ -74,49 +74,12 @@ Report suspected vulnerabilities through [private reporting](SECURITY.md).
 
 ## Build and Run
 
-### Varients
+For the disposable local stack, follow the [Android](dev/local-backend/README.md#android)
+or [iOS](dev/local-backend/README.md#ios) steps. Both require `ENVFILE=.env.local`.
+The `androidDevelopmentDebug` shortcut explicitly selects `.env`, and the iOS
+scheme alone does not select the local file.
 
-The project has testnet and mainnet variants. The development variant is configured to use testnet and the production variant to use mainnet.
-
-Start metro metro
-
-```bash
-yarn start
-```
-
-#### Development
-
-To run the development app on a connected device or emulator:
-
-**Android**
-
-```bash
-yarn androidDevelopmentDebug
-```
-
-**iOS**
-
-```bash
-yarn ios --scheme=hexa_keeper_dev
-```
-
-#### Production
-
-To run the production app on a connected device or emulator:
-
-**Android**
-
-```bash
-yarn androidProductionDebug
-```
-
-**iOS**
-
-```bash
-yarn ios --scheme=hexa_keeper
-```
-
-These commands will build and launch the app on the respective platforms.
+To check a released checkout, see [source and APK verification](reproducibility/README.md#check-the-released-source).
 
 ## PGP
 
@@ -126,63 +89,24 @@ These commands will build and launch the app on the respective platforms.
 
 ## Verify Authenticity of Android APK
 
-Please download an [APK](https://github.com/bithyve/bitcoin-keeper/releases) and keep all these files in the same directory: `Android APK file, SHA256SUM.asc, KEEPER_DETACHED_SIGN.sign`. Make a copy of `Android APK file` and rename it as `Android APK clone`.
+Download the four files from the same [Keeper release](https://github.com/KeeperCommunity/bitcoin-keeper/releases).
+Keep the original names. For v2.6.7, run the following in that directory
+with GnuPG and the Keeper public key. Authenticate the fingerprint above
+through an independent trusted channel before importing the key.
+Check the full primary fingerprint for **both** signatures and stop on failure.
 
-Get the public PGP key for `hexa@bithyve.com` (Hexa Team's PGP key) using
-
-```
-gpg --recv-key "389F 4CAD A078 5AC0 E28A 0C18 1BEB DE26 1DC3 CF62"
-```
-
-or
-
-```
-gpg --keyserver hkps://keys.openpgp.org --recv-key "389F 4CAD A078 5AC0 E28A 0C18 1BEB DE26 1DC3 CF62"
-```
-
-**Verify APK checksum**
-
-Verify the checksum against the APK using:
-
-```
-shasum -a 256 --check SHA256SUM.asc
-```
-
-Output should contain the name of the APK file followed by **OK** as shown below:
-
-```
-Bitcoin_Keeper_v2.0.0.apk: OK
-```
-
-**Verify that the signed checksum is from hexa@bithyve.com**
-
-```
+```bash
+set -eo pipefail
 gpg --verify SHA256SUM.asc
+gpg --decrypt SHA256SUM.asc | cmp - SHA256SUM
+shasum -a 256 --check SHA256SUM
+gpg --verify KEEPER_DETACHED_SIGN.sign Bitcoin_Keeper_v2.6.7.apk
 ```
 
-Output should show Hexa's PGP key **389F 4CAD A078 5AC0 E28A 0C18 1BEB DE26 1DC3 CF62**:
-
-```
-using RSA key 389F4CADA0785AC0E28A0C181BEBDE261DC3CF62
-issuer "hexa@bithyve.com"
-Good signature from "Hexa Team (Hexa Bitcoin Wallet) <hexa@bithyve.com>"
-```
-
-**Alternate method for verifying PGP signature**
-
-Verify the detached signature against the APK file:
-
-```
-gpg --verify KEEPER_DETACHED_SIGN.sign Bitcoin_Keeper_Beta_v1.1.8.apk
-```
-
-Output should show PGP key **389F 4CAD A078 5AC0 E28A 0C18 1BEB DE26 1DC3 CF62**:
-
-```
-using RSA key 389F4CADA0785AC0E28A0C181BEBDE261DC3CF62
-issuer "hexa@bithyve.com"
-Good signature from "Hexa Team (Hexa Bitcoin Wallet) <hexa@bithyve.com>"
-```
+Require a single checksum for `Bitcoin_Keeper_v2.6.7.apk` and an OK result.
+See the [direct APK verifier](reproducibility/README.md#verify-direct-download-assets)
+for Android certificate and package checks. Google Play uses a different signer.
+Authenticity alone cannot establish source reproducibility.
 
 ## Testing
 
