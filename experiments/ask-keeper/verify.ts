@@ -1,5 +1,5 @@
 const base = '6ca92373fbc8f8354c5550551ade224ce3ff9498';
-const lab = base; // Pin the public implementation snapshot before handoff.
+const lab = '7c7b0b90842c6d6d113fdc5740f7b22615721733'; // Public lab snapshot immediately before this pin.
 const repo = 'https://github.com/KeeperCommunity/bitcoin-keeper/tree/';
 
 export const checks = [
