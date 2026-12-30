@@ -9,7 +9,7 @@ import { Vault } from 'src/services/wallets/interfaces/vault';
 
 import useWalletAsset from 'src/hooks/useWalletAsset';
 import { EntityKind, VisibilityType } from 'src/services/wallets/enums';
-import { useNavigation } from '@react-navigation/native';
+import { useIsFocused, useNavigation } from '@react-navigation/native';
 import KeeperModal from 'src/components/KeeperModal';
 import Text from 'src/components/KeeperText';
 import { hp, wp } from 'src/constants/responsive';
@@ -98,6 +98,7 @@ function WalletCardItem({
 const HomeWallet = () => {
   const { colorMode } = useColorMode();
   const navigation = useNavigation();
+  const isFocused = useIsFocused();
   const { wallets } = useWallets({ getAll: true });
   const { translations } = useContext(LocalizationContext);
   const { wallet: walletText, home, common } = translations;
@@ -197,7 +198,7 @@ const HomeWallet = () => {
 
   return (
     <Box style={styles.walletContainer}>
-      <ActivityIndicatorView visible={syncing} showLoader />
+      <ActivityIndicatorView visible={isFocused && syncing} showLoader />
       <Fab
         testID="wallets_add_wallet"
         icon={<AddIcon height={hp(22)} width={wp(22)} />}

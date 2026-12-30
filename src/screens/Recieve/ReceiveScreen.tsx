@@ -2,16 +2,24 @@
 import Text from 'src/components/KeeperText';
 
 import { Box, useColorMode, Pressable, HStack } from '@gluestack-ui/themed-native-base';
-import { ScrollView, StyleSheet, Vibration, TouchableOpacity, TextInput } from 'react-native';
-import React, { useContext, useEffect, useRef, useState } from 'react';
+import {
+  ScrollView,
+  StyleSheet,
+  Vibration,
+  TouchableOpacity,
+  TextInput,
+  useWindowDimensions,
+} from 'react-native';
+import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import Buttons from 'src/components/Buttons';
 
 import ScreenWrapper from 'src/components/ScreenWrapper';
 import { Wallet } from 'src/services/wallets/interfaces/wallet';
 import WalletUtilities from 'src/services/wallets/operations/utils';
-import { hp, windowWidth, wp } from 'src/constants/responsive';
+import { hp, wp } from 'src/constants/responsive';
 import KeeperModal from 'src/components/KeeperModal';
-import WalletOperations from 'src/services/wallets/operations';
+import { checkedAddress } from 'src/screens/Recieve/checkedAddress';
+import useWallets from 'src/hooks/useWallets';
 import Fonts from 'src/constants/Fonts';
 import Colors from 'src/theme/Colors';
 import { LocalizationContext } from 'src/context/Localization/LocContext';
@@ -19,7 +27,7 @@ import DeleteDarkIcon from 'src/assets/images/delete.svg';
 import DeleteIcon from 'src/assets/images/deleteLight.svg';
 import ReceiveAddress from './ReceiveAddress';
 import useSigners from 'src/hooks/useSigners';
-import { SignerType, NetworkType } from 'src/services/wallets/enums';
+import { EntityKind, SignerType, NetworkType } from 'src/services/wallets/enums';
 import { CommonActions, useNavigation } from '@react-navigation/native';
 import ReceiveQR from './ReceiveQR';
 import AddressUsageBadge from './AddressUsageBadge';
@@ -70,13 +78,42 @@ const SignerTypesNeedingRegistration = [
 ];
 
 function ReceiveScreen({ route }: { route }) {
+  const requested: Wallet | Vault = route?.params?.wallet;
+  const { translations } = useContext(LocalizationContext);
+  const network = useAppSelector((state) => state.settings.bitcoinNetworkType);
+  const { wallets } = useWallets({ walletIds: [requested?.id] });
+  const wallet =
+    requested?.entityKind === EntityKind.WALLET
+      ? wallets.find((item) => item.id === requested.id)
+      : requested;
+  if (
+    !requested?.id ||
+    ![EntityKind.WALLET, EntityKind.VAULT].includes(requested.entityKind) ||
+    !network ||
+    requested.networkType !== network ||
+    wallet?.networkType !== network ||
+    !wallet.specs?.transactions ||
+    !Number.isSafeInteger(wallet.specs.nextFreeAddressIndex) ||
+    wallet.specs.nextFreeAddressIndex < 0 ||
+    !Number.isSafeInteger(wallet.specs.totalExternalAddresses) ||
+    wallet.specs.totalExternalAddresses < 1
+  ) {
+    return (
+      <ScreenWrapper>
+        <WalletHeader title={translations.wallet.walletUnavailable} />
+      </ScreenWrapper>
+    );
+  }
+  return <ReceiveContent key={wallet.id} wallet={wallet} />;
+}
+
+function ReceiveContent({ wallet }: { wallet: Wallet | Vault }) {
   const { colorMode } = useColorMode();
+  const { width } = useWindowDimensions();
   const [modalVisible, setModalVisible] = useState(false);
   const [labelsModalVisible, setLabelsModalVisible] = useState(false);
   const [amount, setAmount] = useState('');
   const [equivalentAmount, setEquivalentAmount] = useState<string | number>('0');
-
-  const wallet: Wallet | Vault = route?.params?.wallet;
 
   const { translations } = useContext(LocalizationContext);
   const { common, home, wallet: walletTranslation, vault: vaultTranslations } = translations;
@@ -93,21 +130,12 @@ function ReceiveScreen({ route }: { route }) {
   );
 
   const index = currentAddressIdx - 1;
-  const [derived, setDerived] = useState<{
-    wallet: Wallet | Vault;
-    index: number;
-    address: string;
-  } | null>(null);
-  const receivingAddress =
-    wallet.specs.addresses?.external?.[index] ||
-    (derived?.wallet === wallet && derived.index === index ? derived.address : null);
-
-  // Retry a pending lookup on the next render. An address for a different page is never displayed.
-  useEffect(() => {
-    if (receivingAddress || index < 0) return;
-    const address = WalletOperations.getExternalInternalAddressAtIdx(wallet, index);
-    if (address) setDerived({ wallet, index, address });
-  });
+  const { bitcoinNetworkType } = useAppSelector((state) => state.settings);
+  const [retry, setRetry] = useState(0);
+  const receivingAddress = useMemo(
+    () => checkedAddress(wallet, bitcoinNetworkType, index),
+    [wallet, bitcoinNetworkType, index, retry]
+  );
 
   const addressUsed =
     !!receivingAddress &&
@@ -124,7 +152,6 @@ function ReceiveScreen({ route }: { route }) {
 
   const { satsEnabled }: { satsEnabled: boolean } = useAppSelector((state) => state.settings);
   const currentCurrency = useAppSelector((state) => state.settings.currencyKind);
-  const { bitcoinNetworkType } = useAppSelector((state) => state.settings);
   const exchangeRates = useExchangeRates();
   const currencyCode = useCurrencyCode();
 
@@ -384,22 +411,32 @@ function ReceiveScreen({ route }: { route }) {
           backgroundColor={`${colorMode}.seashellWhite`}
           borderColor={`${colorMode}.dullGreyBorder`}
         >
-          <AddressUsageBadge used={addressUsed} />
-          <TouchableOpacity onPress={() => setLabelsModalVisible(true)} testID="btn_add_labels">
-            {labels.length > 0 ? (
-              <Box style={styles.labelsRow}>
-                <UTXOLabel labels={labels} center addMoreBtn />
-              </Box>
-            ) : (
-              <Text color={`${colorMode}.textGreen`} style={styles.addLablesText} semiBold>
-                {vaultTranslations.addLabeltoAddress}
+          {!receivingAddress ? (
+            <TouchableOpacity testID="retry_receive_address" onPress={() => setRetry(retry + 1)}>
+              <Text color={`${colorMode}.textGreen`} style={styles.addLablesText}>
+                {walletTranslation.retryReceiveAddress}
               </Text>
-            )}
-          </TouchableOpacity>
-          <ReceiveQR qrValue={receiveValue} qrSize={wp(windowWidth * 0.45)} />
-          <Box style={styles.addressContainer}>
-            <ReceiveAddress address={receiveValue} />
-          </Box>
+            </TouchableOpacity>
+          ) : (
+            <>
+              <AddressUsageBadge used={addressUsed} />
+              <TouchableOpacity onPress={() => setLabelsModalVisible(true)} testID="btn_add_labels">
+                {labels.length > 0 ? (
+                  <Box style={styles.labelsRow}>
+                    <UTXOLabel labels={labels} center addMoreBtn />
+                  </Box>
+                ) : (
+                  <Text color={`${colorMode}.textGreen`} style={styles.addLablesText} semiBold>
+                    {vaultTranslations.addLabeltoAddress}
+                  </Text>
+                )}
+              </TouchableOpacity>
+              <ReceiveQR qrValue={receiveValue} qrSize={width * 0.45} />
+              <Box style={styles.addressContainer}>
+                <ReceiveAddress address={receiveValue} />
+              </Box>
+            </>
+          )}
         </Box>
 
         <HStack style={styles.addressPagesBar}>

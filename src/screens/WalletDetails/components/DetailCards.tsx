@@ -1,6 +1,6 @@
 import { Box, useColorMode } from '@gluestack-ui/themed-native-base';
 import React, { useContext } from 'react';
-import { StyleSheet, TouchableOpacity, View } from 'react-native';
+import { StyleSheet, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import Text from 'src/components/KeeperText';
 import { hp, wp } from 'src/constants/responsive';
 import { LocalizationContext } from 'src/context/Localization/LocContext';
@@ -32,6 +32,14 @@ const DetailCards = ({
   const { translations } = useContext(LocalizationContext);
   const { usdtWalletText, buyBTC: buyBTCText, common } = translations;
   const navigation = useNavigation();
+
+  const { width } = useWindowDimensions();
+  // wp uses the launch width. Keep all three touch targets inside the row after resizing.
+  const walletCard = wallet?.entityKind === EntityKind.WALLET && {
+    width: (width * 80) / 375,
+    margin: Math.min((width * 4) / 375, hp(10)),
+    paddingHorizontal: (width * 8) / 375,
+  };
 
   const CardsData = [
     {
@@ -100,7 +108,7 @@ const DetailCards = ({
             backgroundColor={`${colorMode}.primaryBackground`}
             borderWidth={1}
             borderColor={`${colorMode}.separator`}
-            style={styles.card}
+            style={[styles.card, walletCard]}
           >
             <View>
               <ThemedSvg name={Icon} width={18} height={18} />

@@ -1,7 +1,7 @@
 /* eslint-disable react/no-unstable-nested-components */
 import { Box, StatusBar, useColorMode } from '@gluestack-ui/themed-native-base';
 import { StyleSheet } from 'react-native';
-import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   heightPercentageToDP as hp,
   widthPercentageToDP as wp,
@@ -11,7 +11,6 @@ import { useAppDispatch, useAppSelector } from 'src/store/hooks';
 import ToastErrorIcon from 'src/assets/images/toast_error.svg';
 import KeyPadView from 'src/components/AppNumPad/KeyPadView';
 import { LocalizationContext } from 'src/context/Localization/LocContext';
-import DeleteIcon from 'src/assets/images/deleteLight.svg';
 import BiometricIcon from 'src/assets/images/biometric-icon.svg';
 import { changeLoginMethod, storeCreds, switchCredsChanged } from 'src/store/sagaActions/login';
 import KeeperModal from 'src/components/KeeperModal';
@@ -33,6 +32,8 @@ enum PasscodeStages {
   CONFIRM = 'CONFIRM',
 }
 
+type Step = 'edit' | 'reminder' | 'saving' | 'biometric' | 'skip' | 'enroll' | 'done';
+
 export default function CreatePin(props) {
   const { navigation } = props;
   useEffect(() => {
@@ -43,10 +44,28 @@ export default function CreatePin(props) {
     value: '',
     stage: PasscodeStages.CREATE,
   });
-  const [createPassword, setCreatePassword] = useState(false);
+  const [phase, setPhase] = useState<{ step: Step }>({ step: 'edit' });
+  const { step } = phase;
+  // Lock synchronously: multiple taps can use the same render's callbacks.
+  const phaseRef = useRef(phase);
+  const mounted = useRef(false);
+  const [session, setSession] = useState(currentBackupAccountSession);
+  const activeSession = currentBackupAccountSession();
+  const isCurrent = () => mounted.current && session === currentBackupAccountSession();
+  const move = (from: Step, to: Step) => {
+    if (!isCurrent() || phaseRef.current !== phase || step !== from) return false;
+    phaseRef.current = { step: to };
+    setPhase(phaseRef.current);
+    return true;
+  };
+  const [reminderHidden, setReminderHidden] = useState(true);
+  const [notice, setNotice] = useState('');
+  const attempt = useRef(0);
   const { oldPasscode, isForgot = false } = props.route.params || {};
   const dispatch = useAppDispatch();
-  const { credsChanged, hasCreds } = useAppSelector((state) => state.login);
+  const { credsChanged, hasCreds, loading } = useAppSelector((state) => state.login);
+  // A remounted screen may already have a pending or completed setup.
+  const resumeSession = useRef(hasCreds || loading?.storingCreds ? session : null);
   const { translations } = useContext(LocalizationContext);
   const { login, common, error: errorText } = translations;
   const { showToast } = useToastMessage();
@@ -56,18 +75,25 @@ export default function CreatePin(props) {
   const isCreateComplete = createPin.length === 4;
   const isConfirmComplete = confirmPin.length === 4;
   const isPinMatch = isConfirmComplete && createPin === confirmPin;
-  const [enableBiometric, setEnableBiometric] = useState(false);
-  const onboardingAfterBiometricHide = useRef(false);
+  const saving = !!loading?.storingCreds || (step === 'saving' && session === activeSession);
+  const locked = saving || step !== 'edit' || !reminderHidden || hasCreds;
 
-  useEffect(() => () => {
-    onboardingAfterBiometricHide.current = false;
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
   }, []);
 
-  const onBiometricModalHide = useCallback(() => {
-    if (!onboardingAfterBiometricHide.current) return;
-    onboardingAfterBiometricHide.current = false;
-    navigation.replace('OnBoardingSlides');
-  }, [navigation]);
+  useEffect(() => {
+    // Never reuse input or callbacks across an account change, including A -> B -> A.
+    if (session === activeSession || hasCreds || loading?.storingCreds) return;
+    phaseRef.current = { step: 'edit' };
+    setPhase(phaseRef.current);
+    setPinState({ value: '', stage: PasscodeStages.CREATE });
+    setNotice('');
+    setSession(activeSession);
+  }, [session, activeSession, hasCreds, loading?.storingCreds]);
 
   const { loginMethod }: { loginMethod: LoginMethod } = useAppSelector((state) => state.settings);
   const { allAccounts } = useAppSelector((state) => state.account);
@@ -78,16 +104,26 @@ export default function CreatePin(props) {
   const login_text_color = ThemedColor({ name: 'login_text_color' });
 
   useEffect(() => {
-    if (hasCreds) {
-      if (isForgot)
-        props.navigation.replace('LoginStack', { screen: 'EnterSeedScreen', params: { isForgot } });
-      else if (allAccounts.length) props.navigation.replace('OnBoardingSlides');
-      else setEnableBiometric(true);
+    // Storage can settle before the native reminder finishes closing.
+    if (!reminderHidden || !isCurrent()) return;
+    if (notice) {
+      showToast(notice);
+      setNotice('');
+      if (!hasCreds) move('saving', 'edit');
     }
-  }, [hasCreds]);
+    const resuming = step === 'edit' && resumeSession.current === session;
+    if (!hasCreds || (step !== 'saving' && !resuming)) return;
+    if (!isForgot && !allAccounts.length) {
+      move(step, 'biometric');
+    } else if (move(step, 'done')) {
+      if (isForgot)
+        navigation.replace('LoginStack', { screen: 'EnterSeedScreen', params: { isForgot } });
+      else navigation.replace('OnBoardingSlides');
+    }
+  }, [hasCreds, reminderHidden, step, notice]);
 
   useEffect(() => {
-    if (credsChanged === 'changed') {
+    if (isCurrent() && credsChanged === 'changed') {
       if (oldPasscode === '') {
         dispatch(switchCredsChanged());
         props.navigation.goBack();
@@ -101,6 +137,7 @@ export default function CreatePin(props) {
   }, [credsChanged]);
 
   const onPressNumber = (text) => {
+    if (locked || !isCurrent() || phaseRef.current !== phase) return;
     setPinState((currentState) => {
       const currentLength = currentState.value.length;
 
@@ -124,6 +161,7 @@ export default function CreatePin(props) {
   };
 
   const onDeletePressed = () => {
+    if (locked || !isCurrent() || phaseRef.current !== phase) return;
     setPinState((currentState) => {
       const currentLength = currentState.value.length;
 
@@ -143,9 +181,20 @@ export default function CreatePin(props) {
   };
 
   const handleNext = () => {
+    if (!isPinMatch || saving || !move('reminder', 'saving')) return;
+    const id = ++attempt.current;
     dispatch(setIsInitialLogin(true));
-    dispatch(storeCreds(createPin, (error: string) => showToast(error), !!isForgot));
-    setCreatePassword(false);
+    dispatch(
+      storeCreds(
+        createPin,
+        (message: string) => {
+          if (!isCurrent() || id !== attempt.current) return;
+          attempt.current++;
+          setNotice(message);
+        },
+        !!isForgot
+      )
+    );
   };
 
   function CreatePassModalContent() {
@@ -171,19 +220,15 @@ export default function CreatePin(props) {
   }
 
   const selectedAppId = useAppSelector((state) => state.storage.appId);
-  const enrollmentPending = useRef(false);
   const onChangeLoginMethod = async () => {
-    if (enrollmentPending.current) return;
-    enrollmentPending.current = true;
-    const session = currentBackupAccountSession();
-    const isCurrent = () => session === currentBackupAccountSession();
     try {
       const { available } = await RNBiometrics.isSensorAvailable();
       if (!isCurrent()) return;
       if (available) {
         if (loginMethod === LoginMethod.PIN) {
           const origin = await captureCredentialMutation(selectedAppId || undefined);
-          if (!origin || !isCurrent()) return;
+          if (!isCurrent()) return;
+          if (!origin) throw new Error('Unavailable credential');
           const { success } = await RNBiometrics.simplePrompt({
             promptMessage: errorText.confirmIdentity,
           });
@@ -206,6 +251,7 @@ export default function CreatePin(props) {
           }
         } else {
           dispatch(changeLoginMethod(LoginMethod.PIN));
+          if (isCurrent()) navigation.replace('OnBoardingSlides');
         }
       } else {
         showToast(errorText.biometricNotEnabled, <ToastErrorIcon />);
@@ -213,15 +259,12 @@ export default function CreatePin(props) {
           if (isCurrent()) props.navigation.replace('OnBoardingSlides');
         }, 2000);
       }
-    } catch (error) {
+    } catch {
       if (!isCurrent()) return;
-      console.log(error);
       showToast(errorText.errorWithBiometrics, <ToastErrorIcon />);
       setTimeout(() => {
         if (isCurrent()) props.navigation.replace('OnBoardingSlides');
       }, 2000);
-    } finally {
-      enrollmentPending.current = false;
     }
   };
 
@@ -238,8 +281,13 @@ export default function CreatePin(props) {
             </Box>
             <Box style={styles.passCodeWrapper}>
               <Box style={styles.createPasscodeWrapper}>
-                <Text color={login_text_color} style={styles.labelText}>
-                  {login.Createpasscode}
+                <Text
+                  color={login_text_color}
+                  style={styles.labelText}
+                  accessibilityLiveRegion="polite"
+                  numberOfLines={1}
+                >
+                  {saving ? login.savingPasscode : login.Createpasscode}
                 </Text>
                 <PinDotView
                   passCode={createPin}
@@ -269,6 +317,7 @@ export default function CreatePin(props) {
             </Box>
           </Box>
           <KeyPadView
+            disabled={locked}
             onDeletePressed={onDeletePressed}
             onPressNumber={onPressNumber}
             ClearIcon={<ThemedSvg name="delete_icon" />}
@@ -277,9 +326,12 @@ export default function CreatePin(props) {
           />
           <Box style={styles.btnWrapper}>
             <Buttons
-              primaryCallback={() => setCreatePassword(true)}
-              primaryText={common.create}
-              primaryDisable={!isPinMatch}
+              primaryCallback={() => {
+                if (!locked && isPinMatch && move('edit', 'reminder')) setReminderHidden(false);
+              }}
+              primaryText={saving ? login.savingPasscode : common.create}
+              primaryLoading={saving}
+              primaryDisable={locked || !isPinMatch}
               primaryBackgroundColor={login_button_backGround}
               primaryTextColor={login_button_text_color}
               fullWidth
@@ -287,9 +339,12 @@ export default function CreatePin(props) {
           </Box>
         </Box>
       </Box>
+      {/* Retire native hide callbacks before the next reminder can open. */}
       <KeeperModal
-        visible={createPassword}
+        key={reminderHidden ? 'idle' : 'reminder'}
+        visible={step === 'reminder' && session === activeSession}
         close={() => {}}
+        loading={saving}
         title={login.rememberPasscode}
         subTitle={login.storingDeviceSecure}
         modalBackground={`${colorMode}.modalWhiteBackground`}
@@ -300,13 +355,17 @@ export default function CreatePin(props) {
         secondaryButtonText={common.back}
         buttonCallback={handleNext}
         secondaryCallback={() => {
-          setCreatePassword(false);
+          move('reminder', 'edit');
+        }}
+        onModalHide={() => {
+          if (mounted.current && phaseRef.current === phase && step !== 'reminder')
+            setReminderHidden(true);
         }}
         Content={CreatePassModalContent}
         subTitleWidth={wp(80)}
       />
       <KeeperModal
-        visible={enableBiometric}
+        visible={step === 'biometric' && session === activeSession}
         close={() => {}}
         title={login.enableBiometric}
         subTitle={login.fingerprintOrFace}
@@ -317,15 +376,15 @@ export default function CreatePin(props) {
         buttonText={common.continue}
         secondaryButtonText={common.cancel}
         buttonCallback={() => {
-          setEnableBiometric(false);
-          onChangeLoginMethod();
+          move('biometric', 'enroll');
         }}
         secondaryCallback={() => {
-          if (onboardingAfterBiometricHide.current) return;
-          onboardingAfterBiometricHide.current = true;
-          setEnableBiometric(false);
+          move('biometric', 'skip');
         }}
-        onModalHide={onBiometricModalHide}
+        onModalHide={() => {
+          if (move('skip', 'done')) navigation.replace('OnBoardingSlides');
+          else if (move('enroll', 'done')) onChangeLoginMethod();
+        }}
         Content={BiometricContent}
       />
     </Box>

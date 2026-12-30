@@ -30,6 +30,7 @@ import {
   setPendingSetupResume,
   setKey,
   setupLoading,
+  finishStoringCreds,
   setRecepitVerificationError,
   setRecepitVerificationFailed,
   credsAuthenticatedError,
@@ -86,7 +87,12 @@ export const stringToArrayBuffer = (byteString: string): Uint8Array => {
 let signupInFlight = false;
 
 function* credentialsStorageWorker({ payload }) {
-  if (signupInFlight) return;
+  if (signupInFlight) {
+    payload.callback?.('PIN setup already in progress');
+    return;
+  }
+  let stored = false;
+  let failure = 'Could not complete PIN setup';
   signupInFlight = true;
   const originSession = currentBackupAccountSession();
   const isCurrent = () => originSession === currentBackupAccountSession();
@@ -147,7 +153,7 @@ function* credentialsStorageWorker({ payload }) {
     );
     if (!isCurrent()) return;
     if (pinStored !== true) {
-      payload.callback?.(typeof pinStored === 'string' ? pinStored : 'Could not store PIN');
+      failure = typeof pinStored === 'string' && pinStored ? pinStored : 'Could not store PIN';
       return;
     }
 
@@ -161,6 +167,7 @@ function* credentialsStorageWorker({ payload }) {
     if (opened.isActive && !opened.isActive()) return;
     yield put(setKey(AES_KEY));
     yield put(setCredStored());
+    stored = true;
     yield put(setAppVersion(DeviceInfo.getVersion()));
 
     yield call(dbManager.createObject, RealmSchema.VersionHistory, {
@@ -186,9 +193,15 @@ function* credentialsStorageWorker({ payload }) {
 
     if (isCurrent()) yield put(connectToNode());
   } catch {
-    if (isCurrent()) payload.callback?.('Could not complete PIN setup');
+    // A later startup failure must not turn a committed credential into a retry.
+    if (stored && isCurrent())
+      payload.callback?.('Passcode saved, but some startup tasks could not finish.');
   } finally {
     signupInFlight = false;
+    if (!stored) {
+      yield put(finishStoringCreds());
+      if (isCurrent()) payload.callback?.(failure);
+    }
   }
 }
 

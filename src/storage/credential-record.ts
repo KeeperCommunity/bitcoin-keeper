@@ -1,7 +1,6 @@
 import { Buffer } from 'buffer';
 import { TurboModuleRegistry, type TurboModule } from 'react-native';
 import { equalBytes } from '@noble/curves/utils.js';
-import { scryptAsync } from '@noble/hashes/scrypt.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { decrypt, hash512 } from '../utils/service-utilities/encryption';
@@ -97,13 +96,36 @@ export function parseCredential(value: string): CredentialRecord {
   return record as LegacyCredential;
 }
 
-const derive = (pin: string, salt: string, isCurrent: () => boolean) =>
-  scryptAsync(pin, hexToBytes(salt), {
-    ...SCRYPT_V1,
-    onProgress() {
-      if (!isCurrent()) throw new Error('Credential request changed');
-    },
-  });
+async function derive(pin: string, salt: string, isCurrent: () => boolean) {
+  if (!isCurrent()) throw invalidRecord();
+  const password = utf8ToBytes(pin);
+  const { dkLen, ...options } = SCRYPT_V1;
+  try {
+    // Load only for v1. QuickCrypto dispatches EVP_PBE_scrypt to Nitro's worker
+    // pool. In-flight work cannot be cancelled, so discard stale completions.
+    const { scrypt } =
+      require('react-native-quick-crypto') as typeof import('react-native-quick-crypto');
+    const result = await new Promise<Uint8Array>((resolve, reject) => {
+      scrypt(password, hexToBytes(salt), dkLen, options, (error, bytes) => {
+        if (error !== null || !(bytes instanceof Uint8Array) || bytes.length !== dkLen) {
+          if (bytes instanceof Uint8Array) bytes.fill(0);
+          reject(invalidRecord());
+          return;
+        }
+        resolve(bytes);
+      });
+    });
+    if (!isCurrent()) {
+      result.fill(0);
+      throw invalidRecord();
+    }
+    return result;
+  } catch {
+    throw invalidRecord();
+  } finally {
+    password.fill(0);
+  }
+}
 
 export async function matchesPin(record: CredentialRecord, pin: string, isCurrent: () => boolean) {
   if (!isAppPin(pin)) return false;

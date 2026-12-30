@@ -1,6 +1,6 @@
 {
   "name": "hexa_keeper",
-  "version": "2.6.8",
+  "version": "2.6.9",
   "private": true,
   "scripts": {
     "ios": "npx react-native run-ios --scheme=hexa_keeper_dev --simulator 'iPhone 16' ",
@@ -110,6 +110,8 @@
     "react-native-nitro-modules": "0.36.5",
     "react-native-pdf": "7.0.4",
     "react-native-qrcode-svg": "6.3.2",
+    "react-native-quick-base64": "3.0.3",
+    "react-native-quick-crypto": "1.1.12",
     "react-native-randombytes": "3.6.1",
     "react-native-reanimated": "4.3.0",
     "react-native-responsive-screen": "1.4.2",

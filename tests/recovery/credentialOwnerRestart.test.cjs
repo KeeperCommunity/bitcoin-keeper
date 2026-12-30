@@ -127,11 +127,7 @@ function fixture(options = {}) {
         importKey() {}
         verify() { return options.signatureAccepted !== false; }
       } };
-      if (name === '@noble/hashes/scrypt.js') {
-        const { scryptAsync } = require(name);
-        // Noble requires options constructed in the same VM as its module.
-        return { scryptAsync: (pin, salt, opts) => scryptAsync(pin, salt, { ...opts }) };
-      }
+      if (name === 'react-native-quick-crypto') return { scrypt: options.scrypt ?? require('node:crypto').scrypt };
       if (name === 'buffer' || name.startsWith('@noble/')) return require(name);
       throw Error('Unexpected dependency: ' + name);
     },
@@ -149,6 +145,7 @@ function fixture(options = {}) {
   scope.SecureStore = credentialScope.exports;
   compile('let loginAttempt;\n' + worker.getText(loginSource), scope);
   control.api = scope.SecureStore;
+  control.credentials = recordScope.exports;
   control.run = async () => {
     const challenge = options.biometric
       ? await control.api.beginBiometricChallenge(owner, 'login') : undefined;
@@ -334,3 +331,58 @@ for (const [reason, options, expectedOpens] of [
     assert.equal(f.writes.length, 0);
   });
 }
+
+test('v1 native contract matches Noble for setup and cold verification', async () => {
+  const { scryptAsync } = require('@noble/hashes/scrypt.js');
+  const options = { N: 32768, r: 8, p: 3, maxmem: 33 * 1024 * 1024 };
+  const current = () => true;
+  const credentials = fixture({ scrypt(password, salt, length, params, done) {
+    assert.deepEqual([...password], [48, 49, 50, 51]);
+    assert.equal(salt.length, 16);
+    assert.equal(length, 32);
+    assert.deepEqual({ ...params }, options);
+    require('node:crypto').scrypt(password, salt, length, params, done);
+  } }).credentials;
+  const record = await credentials.newCredential('0123', keyFor('A'), current);
+  const reference = await scryptAsync('0123', Buffer.from(record.salt, 'hex'), { ...options, dkLen: 32 });
+  assert.equal(record.verifier, Buffer.from(reference).toString('hex'));
+  const saved = { version: 1, key: keyFor('A'), salt: '00112233445566778899aabbccddeeff',
+    verifier: '33697220459b8107ee093ba9dff17e79d0a038e36a6d15a3d57508d54ba103ec' };
+  assert.equal(await credentials.matchesPin(saved, '0123', current), true);
+  assert.equal(await fixture().credentials.matchesPin(saved, '0124', current), false);
+});
+
+test('bridge failures and malformed output cannot create or authenticate a credential', async () => {
+  const record = { version: 1, key: keyFor('A'), salt: '00'.repeat(16), verifier: '00'.repeat(32) };
+  let response;
+  const { credentials } = fixture({ scrypt(...args) { response(args.at(-1)); } });
+  for (response of [
+    () => { throw Error('synthetic failure'); },
+    done => done(Error('synthetic failure'), Buffer.alloc(32)),
+    done => done(false, Buffer.alloc(32)),
+    ...[undefined, '0'.repeat(32), Array(32).fill(0), new Uint16Array(32),
+      Buffer.alloc(31), Buffer.alloc(33)].map(value => done => done(null, value)),
+  ]) {
+    await assert.rejects(credentials.newCredential('0123', record.key, () => true), /Saved credential is unavailable/);
+    await assert.rejects(credentials.matchesPin(record, '0123', () => true), /Saved credential is unavailable/);
+  }
+});
+
+test('stale requests skip dispatch or discard and clear a late native result', async () => {
+  let finish;
+  let current = false;
+  const { credentials } = fixture({ scrypt(...args) { finish = args.at(-1); } });
+  const create = () => credentials.newCredential('0123', keyFor('A'), () => current);
+  await assert.rejects(create());
+  assert.equal(finish, undefined);
+  const record = { version: 1, key: keyFor('A'), salt: '00'.repeat(16), verifier: '11'.repeat(32) };
+  for (const request of [create, () => credentials.matchesPin(record, '0123', () => current)]) {
+    current = true;
+    const pending = request();
+    current = false;
+    const result = Buffer.alloc(32, 0x11);
+    finish(null, result);
+    await assert.rejects(pending);
+    assert.deepEqual(result, Buffer.alloc(32));
+  }
+});

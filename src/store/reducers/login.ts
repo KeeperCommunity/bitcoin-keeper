@@ -102,7 +102,11 @@ const loginSlice = createSlice({
     pinChangedFailed: (state, action: PayloadAction<boolean>) => {
       state.pinChangedFailed = action.payload;
     },
+    finishStoringCreds: (state) => {
+      state.loading.storingCreds = false;
+    },
     setupLoading: (state, action: PayloadAction<string>) => {
+      if (action.payload === 'storingCreds') state.loading.storingCreds = true;
       const isFailed =
         action.payload === 'authenticating' && !state.loading[action.payload] === true
           ? false
@@ -172,6 +176,7 @@ export const {
   setCredStored,
   setPendingSetupResume,
   setupLoading,
+  finishStoringCreds,
   setKey,
   setAppCreationError,
   setRecepitVerificationError,

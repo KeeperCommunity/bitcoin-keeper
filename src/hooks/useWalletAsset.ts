@@ -5,14 +5,13 @@ import AssistedIcon from 'src/assets/images/assisted-vault-white-icon.svg';
 import idx from 'idx';
 import { Wallet } from 'src/services/wallets/interfaces/wallet';
 import {
-  DerivationPurpose,
   EntityKind,
   MiniscriptTypes,
+  ScriptTypes,
   VaultType,
   WalletType,
 } from 'src/services/wallets/enums';
 import { Vault } from 'src/services/wallets/interfaces/vault';
-import WalletUtilities from 'src/services/wallets/operations/utils';
 import Colors from 'src/theme/Colors';
 import UsdtWalletLogo from 'src/assets/images/usdt-wallet-logo.svg';
 import { USDTWallet } from 'src/services/wallets/factories/USDTWalletFactory';
@@ -109,9 +108,9 @@ const useWalletAsset = () => {
       const isWatchOnly = wallet.type === WalletType.IMPORTED && !idx(wallet, (_) => _.specs.xpriv);
       if (isWatchOnly) walletKind = 'Watch Only';
 
-      const derivationPath = idx(wallet, (_) => _.derivationDetails.xDerivationPath);
-      const isTaprootWallet =
-        derivationPath && WalletUtilities.getPurpose(derivationPath) === DerivationPurpose.BIP86;
+      // A saved wallet may use a path (e.g. BIP49) outside the derivation
+      // helper's supported purposes. The badge only needs its stored script type.
+      const isTaprootWallet = wallet.scriptType === ScriptTypes.P2TR;
 
       tags = [{ tag: walletKind }, { tag: isTaprootWallet ? 'Taproot' : 'Single-Key' }];
     }

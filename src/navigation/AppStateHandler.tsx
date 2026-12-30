@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { AppState, Linking } from 'react-native';
+import { useEffect, useRef } from 'react';
+import { AppState, type AppStateStatus, Linking } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { useDispatch } from 'react-redux';
 import { setHasDeepLink } from 'src/store/reducers/login';
@@ -9,8 +9,7 @@ import { PASSCODE_TIMEOUT } from './appLockTimeout';
 
 const AppStateHandler = () => {
   const navigation = useNavigation();
-  const [appState, setAppState] = useState(AppState.currentState);
-  const [lastBackgroundTime, setLastBackgroundTime] = useState(null);
+  const backgroundSince = useRef<number | null>(null);
   const dispatch = useDispatch();
   const triggeredDeepLink = useRef<string | null>(null);
 
@@ -22,15 +21,17 @@ const AppStateHandler = () => {
   }, []);
 
   useEffect(() => {
-    const handleAppStateChange = (nextAppState) => {
-      if (appState === 'active' && nextAppState.match(/inactive|background/)) {
-        setLastBackgroundTime(Date.now());
-      } else if (appState.match(/inactive|background/) && nextAppState === 'active') {
-        // App is coming to the foreground, check elapsed time
+    const handleAppStateChange = (nextAppState: AppStateStatus) => {
+      // Native events can arrive before React commits another render. Record the
+      // first pause and consume it once, before dispatching or resetting navigation.
+      if (nextAppState === 'inactive' || nextAppState === 'background') {
+        backgroundSince.current ??= Date.now();
+      } else if (nextAppState === 'active' && backgroundSince.current !== null) {
+        const timedOut = Date.now() - backgroundSince.current > PASSCODE_TIMEOUT;
+        backgroundSince.current = null;
         const state = navigation.getState();
         const activeRoute = state?.routes[state.index];
         const notLoginStack = activeRoute?.name !== 'LoginStack';
-        const timedOut = lastBackgroundTime && Date.now() - lastBackgroundTime > PASSCODE_TIMEOUT;
 
         if (notLoginStack && timedOut) {
           dispatch(setHasDeepLink(triggeredDeepLink.current));
@@ -56,14 +57,14 @@ const AppStateHandler = () => {
           }
         }
       }
-      setAppState(nextAppState);
     };
 
+    if (AppState.currentState) handleAppStateChange(AppState.currentState);
     const subscription = AppState.addEventListener('change', handleAppStateChange);
     return () => {
       subscription.remove();
     };
-  }, [appState, lastBackgroundTime, navigation]);
+  }, [dispatch, navigation]);
 
   return null;
 };
