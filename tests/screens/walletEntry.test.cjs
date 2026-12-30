@@ -86,8 +86,13 @@ function fixture(width = 390) {
     useContext: () => ({ translations }), useRef: (current) => (slots[index++] ??= { current }),
     useEffect: (fn, deps) => {
       const i = index++;
-      if (!deps || !slots[i] || deps.some((value, j) => value !== slots[i][j])) effects.push(fn);
-      slots[i] = deps;
+      if (!deps || !slots[i] || deps.some((value, j) => value !== slots[i].deps[j])) {
+        const current = slots;
+        effects.push(() => {
+          current[i]?.cleanup?.();
+          current[i] = { deps, cleanup: fn() };
+        });
+      }
     },
     useState: (value) => {
       const i = index++;
@@ -114,6 +119,7 @@ function fixture(width = 390) {
     'react-redux': { useDispatch: () => noop },
     '@realm/react': {
       useQuery: () => f.rows,
+      useObject: (schema, id) => mocks['@realm/react'].useRealm().objectForPrimaryKey(schema, id),
       useRealm: () => ({
         objectForPrimaryKey(schema, id) {
           const rows = schema === 'Vault' ? f.vaults : f.rows;
@@ -131,27 +137,34 @@ function fixture(width = 390) {
     },
     'src/storage/realm/enum': { RealmSchema: { Vault: 'Vault', Wallet: 'Wallet' } },
     'src/storage/realm/utils': { getJSONFromRealmObject: (row) => row.toJSON?.() ?? row },
-    'src/store/hooks': { useAppSelector: (select) => select(state), useAppDispatch: () => noop },
+    'src/store/hooks': { useAppSelector: (select) => select(state), useAppDispatch: () => f.dispatch || noop },
+    'src/store/sagaActions/wallets': { generateNewAddress: (wallet) => ({ wallet }) },
+    '../Vault/HardwareModalMap': { InteracationMode: { ADDRESS_VERIFICATION: 'verify' } },
     'src/store/reducers/send_and_receive': { sendPhaseOneReset: noop },
     'src/services/sentry': { SentryErrorBoundary: (component) => component },
     'src/services/wallets/enums': {
       EntityKind: { WALLET: 'WALLET', VAULT: 'VAULT', USDT_WALLET: 'USDT_WALLET' },
       VisibilityType: { DEFAULT: 'DEFAULT', HIDDEN: 'HIDDEN' }, WalletType: { DEFAULT: 'DEFAULT' },
-      VaultType: { CANARY: 'CANARY' }, SignerType: {}, NetworkType: {}, PaymentInfoKind: { ADDRESS: 'ADDRESS' },
+      VaultType: { CANARY: 'CANARY' }, SignerType: { LEDGER: 'LEDGER' }, NetworkType: {}, PaymentInfoKind: { ADDRESS: 'ADDRESS' },
     },
     'src/hooks/useWalletAsset': { default: () => ({ getWalletTags: noop, getWalletCardGradient: noop }) },
     'src/hooks/useWalletRefresh': { useWalletRefresh: () => ({ refresh: ([row]) => f.refresh.push(row) }) },
     'src/hooks/useUTXOSpendability': { useUTXOSpendability: () => ({}) },
     'src/hooks/useToastMessage': { default: () => ({ showToast: (msg) => f.notices.push(msg) }) },
     'src/hooks/useVault': { default: () => ({ allVaults: f.vaults }) },
-    'src/hooks/useSigners': { default: () => ({ vaultSigners: [] }) },
+    'src/hooks/useSigners': { default: () => ({ vaultSigners: f.signers || [] }) },
     'src/hooks/useSignerMap': { default: () => ({}) },
     'src/hooks/useLabelsNew': { default: () => ({}) },
     'src/hooks/useSmallDevices': { default: noop },
     'src/hooks/useExchangeRates': { default: noop },
     'src/store/hooks/state-selectors/useCurrencyCode': { default: noop },
     'src/components/ThemedColor/ThemedColor': { default: noop },
-    './useSendRefresh': { useSendRefresh: () => ({ ownsAttempt: () => true }) },
+    './useSendRefresh': {
+      useSendRefresh: (sender) => {
+        f.entry = sender;
+        return { ownsAttempt: () => !f.expired };
+      },
+    },
     idx: { default: (item, fn) => fn(item) },
     'src/services/wallets/operations/utils': { default: {
       getNetworkByType: (type) => type,
@@ -162,6 +175,7 @@ function fixture(width = 390) {
       }),
     } },
   };
+  f.mocks = mocks;
   mocks['src/services/wallets/operations'] = { default: addressOperations(
     mocks['src/services/wallets/operations/utils'].default,
     mocks['src/services/wallets/enums'].EntityKind
@@ -288,7 +302,8 @@ test('7000 sats external Send checks address and fees, then retries to amount en
   f.state.network.averageTxFees = {};
   proceed();
   assert.equal(f.actions[0].name, 'AddSendAmount');
-  assert.equal(f.actions[0].params.sender, f.wallet);
+  assert.deepEqual(f.actions[0].params.sender, f.wallet);
+  assert.notEqual(f.actions[0].params.sender, f.wallet);
 });
 
 test('watch-only Send returns with feedback, Receive still shows the selected address', () => {
@@ -397,6 +412,223 @@ test('page changes clear the previous address on thrown, empty and invalid looku
   assertAddress(destination(), 'derived');
   views(destination(), 'touch').find((p) => p.testID === 'btn_address_page_1').onPress();
   assertAddress(destination(), 'fixture');
+});
+
+for (const kind of ['WALLET', 'VAULT']) {
+  function mountedReceive() {
+    const f = fixture();
+    const row = kind === 'VAULT' ? { ...vault(f, 'new'), archivedId: 'old' } : f.wallet;
+    row.presentationData.visibility = 'HIDDEN';
+    const route = { params: { wallet: structuredClone(row) } };
+    const set = (current) => {
+      const other = { ...row, id: 'other', specs: structuredClone(f.wallet.specs) };
+      f[kind === 'VAULT' ? 'vaults' : 'rows'] = [other, ...(current ? [current] : [])];
+    };
+    set(row);
+    const render = () => f.receive(route);
+    assertAddress(render(), 'fixture');
+    return { row, set, render };
+  }
+
+  for (const change of [null, { invalid: true }, { networkType: 'TESTNET' },
+    { entityKind: kind === 'VAULT' ? 'WALLET' : 'VAULT' },
+    ...(kind === 'VAULT' ? [{ archived: true }] : [])]) {
+    test('mounted Receive blocks ' + kind + ' after ' + JSON.stringify(change), () => {
+      const { row, set, render } = mountedReceive();
+      set(change && { ...row, ...change });
+      const tree = render();
+      assert.equal(views(tree, './ReceiveQR').length, 0);
+      assert.equal(views(tree, './ReceiveAddress').length, 0);
+      assert.equal(views(tree, 'touch').length, 0);
+    });
+  }
+
+  test('Receive follows the next free ' + kind + ' page until explicit selection', () => {
+    const { row, render } = mountedReceive();
+    row.specs.addresses.external.push('derived');
+    row.specs.totalExternalAddresses = 2;
+    row.specs.nextFreeAddressIndex = 1;
+    const tree = render();
+    assertAddress(tree, 'derived');
+    views(tree, 'touch').find((p) => p.testID === 'btn_address_page_1').onPress();
+    assertAddress(render(), 'fixture');
+  });
+
+  test('Receive tracks live ' + kind + ' address changes and rechecks deletion on retry', () => {
+    const { row, set, render } = mountedReceive();
+    row.specs.addresses.external[0] = 'derived';
+    assertAddress(render(), 'derived');
+    row.specs.addresses.external[0] = 'invalid';
+    const retry = assertUnavailable(render());
+    set(null);
+    retry.onPress();
+    assert.equal(views(render(), 'touch').length, 0);
+  });
+}
+
+function receiveFlows() {
+  const f = fixture();
+  const row = vault(f, 'active');
+  f.vaults = [row];
+  f.signers = [{ type: 'LEDGER', masterFingerprint: 'synthetic' }];
+  const route = { params: { wallet: structuredClone(row) } };
+  const render = () => f.receive(route);
+  render();
+  const labels = () => views(render(), 'touch').find((p) => p.testID === 'btn_add_labels').onPress;
+  const verify = () => views(render(), 'src/components/Buttons')[0].primaryCallback;
+  const generate = () => views(views(render(), 'src/components/WalletHeader')[0].rightComponent, 'touch')[0];
+  const advance = () => {
+    row.specs.addresses.external.push('derived');
+    row.specs.totalExternalAddresses = 2;
+    row.specs.nextFreeAddressIndex = 1;
+  };
+  return { f, row, render, labels, verify, generate, advance };
+}
+
+test('Receive pins the label editor on refresh and closes it on address replacement', () => {
+  const { row, render, labels, advance } = receiveFlows();
+  const editor = () => views(render(), '../UTXOManagement/components/LabelsEditor')[0];
+  labels()();
+  advance();
+  assert.equal(editor().address, 'fixture');
+  row.specs.addresses.external[0] = 'derived';
+  assert.equal(editor(), undefined);
+  assertUnavailable(render()).onPress();
+  assertAddress(render(), 'derived');
+});
+
+test('Receive pins device verification and checks the live address before connecting', () => {
+  const { f, row, render, verify, advance } = receiveFlows();
+  verify()();
+  advance();
+  assertAddress(render(), 'fixture');
+  f.actions.pop().params.callback(f.signers[0], 'device');
+  assert.equal(f.actions.pop().params.receiveAddressIndex, 0);
+  verify()();
+  const select = f.actions.pop().params.callback;
+  row.specs.addresses.external[0] = 'derived';
+  select(f.signers[0], 'device');
+  assert.equal(f.actions.length, 0);
+  assertUnavailable(render());
+});
+
+test('Receive rejects a stale default page tap before the refresh renders', () => {
+  const { f, render, labels, verify, advance } = receiveFlows();
+  const edit = labels();
+  const start = verify();
+  advance();
+  start();
+  edit();
+  assert.equal(f.actions.length, 0);
+  assertAddress(render(), 'derived');
+  assert.equal(views(render(), '../UTXOManagement/components/LabelsEditor').length, 0);
+});
+
+test('Receive rejects stale workflow taps and delayed selection after archival', () => {
+  const { f, row, render, labels, verify } = receiveFlows();
+  const edit = labels();
+  const start = verify();
+  start();
+  const select = f.actions.pop().params.callback;
+  row.archived = true;
+  start();
+  select(f.signers[0], 'device');
+  assert.equal(f.actions.length, 0);
+  row.archived = false;
+  row.specs.addresses.external[0] = 'derived';
+  edit();
+  assert.equal(views(render(), '../UTXOManagement/components/LabelsEditor').length, 0);
+});
+
+test('Receive retries failed generation once and selects only the committed page', () => {
+  const { f, row, render, generate } = receiveFlows();
+  let writes = 0;
+  f.dispatch = ({ wallet }) => {
+    assert.equal(wallet.id, row.id);
+    if (++writes === 2) {
+      row.specs.totalExternalAddresses++;
+      row.specs.addresses.external.push('derived');
+    }
+  };
+  const button = generate();
+  button.onPress();
+  button.onPress();
+  assert.equal(writes, 1);
+  const failed = render();
+  assert.ok(views(failed, 'touch').some((p) => p.testID === 'btn_address_page_0'));
+  const retry = assertUnavailable(failed);
+  retry.onPress();
+  retry.onPress();
+  assert.equal(writes, 2);
+  assertAddress(render(), 'derived');
+  views(render(), 'touch').find((p) => p.testID === 'btn_address_page_1').onPress();
+  assertAddress(render(), 'fixture');
+  views(render(), 'touch').find((p) => p.testID === 'btn_add_labels').onPress();
+  assert.equal(views(render(), '../UTXOManagement/components/LabelsEditor')[0].address, 'fixture');
+});
+
+test('Receive can retry a thrown dispatch and refuses to generate for an archived vault', () => {
+  const { f, row, render, generate } = receiveFlows();
+  f.dispatch = () => { throw Error('write failed'); };
+  generate().onPress();
+  const retry = assertUnavailable(render());
+  let writes = 0;
+  f.dispatch = () => { writes++; };
+  row.archived = true;
+  retry.onPress();
+  assert.equal(writes, 0);
+  assert.equal(views(render(), './ReceiveQR').length, 0);
+});
+
+test('Receive cancels verification after leaving a page even if it is selected again', () => {
+  const { f, row, render, verify } = receiveFlows();
+  row.specs.totalExternalAddresses = 2;
+  row.specs.addresses.external.push('derived');
+  verify()();
+  const select = f.actions.pop().params.callback;
+  const navigate = (label) => views(render(), 'touch').find((p) => p.accessibilityLabel === label).onPress();
+  navigate(translations.common.next);
+  navigate(translations.common.back);
+  assertAddress(render(), 'fixture');
+  select(f.signers[0], 'device');
+  assert.equal(f.actions.length, 0);
+});
+
+test('Receive observes a commit before retry without a second generation', () => {
+  const { f, row, render, generate } = receiveFlows();
+  let writes = 0;
+  f.dispatch = () => { writes++; };
+  generate().onPress();
+  const retry = assertUnavailable(render());
+  row.specs.totalExternalAddresses++;
+  row.specs.addresses.external.push('derived');
+  retry.onPress();
+  assert.equal(writes, 1);
+  assertAddress(render(), 'derived');
+});
+
+test('Receive pagination fits after tablet resize with enlarged text', () => {
+  const f = fixture(1024);
+  f.wallet.specs.totalExternalAddresses = 10000;
+  f.wallet.specs.nextFreeAddressIndex = 9999;
+  f.wallet.specs.addresses.external = { 9999: 'fixture' };
+  for (const width of [1024, 320, 390]) {
+    f.width = width;
+    const tree = f.receive({ params: { wallet: f.wallet } });
+    const buttons = views(tree, 'touch');
+    const index = buttons.findIndex((p) => p.testID === 'btn_address_page_9999');
+    const input = views(tree, 'box').find((p) => Array.isArray(p.style) && p.style[1]?.width);
+    const { style } = views(tree, 'src/components/KeeperText').find((p) => p.children[0] === 'of ');
+    const fixed = buttons.slice(index, index + 2).reduce((sum, p) =>
+      sum + p.style.width + 2 * (p.style.marginHorizontal || 0), input.style[1].width + style.marginLeft);
+    assert.ok(fixed + 100 <= width - 40, fixed + ' fixed points at ' + width);
+    if (width === 320) {
+      for (const button of buttons.slice(index, index + 2)) {
+        assert.ok(button.style.width >= 44 && button.style.height >= 44);
+        assert.ok(button.accessibilityLabel);
+      }
+    }
+  }
 });
 
 test('invalid cached address is never exposed, including on a stale incoming route', () => {
@@ -538,7 +770,8 @@ test('migration keeps health checks and rechecks the exact destination after the
   }
   assert.equal(f.actions.length, 1);
   assert.equal(f.actions[0].params.internalRecipients[0].id, target.id);
-  assert.equal(f.actions[0].params.sender, sender);
+  assert.deepEqual(f.actions[0].params.sender, sender);
+  assert.notEqual(f.actions[0].params.sender, sender);
 });
 
 test('failed picker return clears the previous choice and allows re-selection', () => {
@@ -592,6 +825,230 @@ test('invalidating a managed route record cannot crash the next render or Procee
   valid = false;
   f.vaults = [];
   proceed(f.send(route));
+  assert.equal(f.lookups, 0);
+  assert.equal(f.actions.length, 0);
+  assert.equal(f.notices.pop(), translations.wallet.walletUnavailable);
+});
+
+function externalSend(f, params) {
+  const route = { params };
+  views(f.send(route), 'src/components/KeeperTextInput')[0].onChangeText('valid');
+  return f.send(route);
+}
+
+for (const kind of ['WALLET', 'VAULT']) {
+  const setup = () => {
+    const f = fixture();
+    const sender = kind === 'WALLET' ? f.wallet : vault(f, 'source');
+    const store = (row) => {
+      f[kind === 'WALLET' ? 'rows' : 'vaults'] = [
+        { ...sender, id: 'other' }, ...(row ? [row] : []),
+      ];
+    };
+    store(sender);
+    return { f, sender, store };
+  };
+
+  test(kind + ' Send uses stored data at entry and again before amount, retaining the selected array', () => {
+    const { f, sender, store } = setup();
+    const selectedUTXOs = [{ txId: 'coin', vout: 1, value: 2000, address: 'fixture' }];
+    const current = {
+      ...sender, specs: { ...sender.specs, confirmedUTXOs: selectedUTXOs,
+        balances: { confirmed: 2000, unconfirmed: 0 } },
+    };
+    store(current);
+    const tree = externalSend(f, { sender, selectedUTXOs });
+    assert.deepEqual(f.entry, current);
+    const latest = { ...current, presentationData: { ...sender.presentationData, name: 'Updated' } };
+    store(latest);
+    f.expired = true;
+    proceed(tree);
+    assert.equal(f.actions.length, 0);
+    assert.equal(f.notices.pop(), translations.error.sendSyncRetry);
+    f.expired = false;
+    proceed(tree);
+    assert.equal(f.actions[0].name, 'AddSendAmount');
+    const params = f.actions[0].params;
+    assert.deepEqual(params.sender, latest);
+    assert.equal(params.selectedUTXOs, selectedUTXOs);
+    assert.equal(params.totalUtxosAmount, 2000);
+  });
+
+  test(kind + ' unselected Send passes current balances and coin availability to amount entry', () => {
+    const { f, sender, store } = setup();
+    const tree = externalSend(f, { sender });
+    const current = {
+      ...sender,
+      specs: {
+        ...sender.specs,
+        balances: { confirmed: 5000, unconfirmed: 300 },
+        confirmedUTXOs: [{ txId: 'held', vout: 0, value: 5000, spendability: 'doNotSpend' }],
+        unconfirmedUTXOs: [{ txId: 'new', vout: 1, value: 300 }],
+      },
+    };
+    store(current);
+    proceed(tree);
+    assert.equal(f.actions[0].name, 'AddSendAmount');
+    assert.deepEqual(f.actions[0].params.sender, current);
+    assert.deepEqual(f.actions[0].params.selectedUTXOs, []);
+  });
+
+  test(kind + ' Send rejects unavailable sources on render and between render and tap', () => {
+    const { f, sender, store } = setup();
+    const tree = externalSend(f, { sender });
+    for (const change of [
+      null, { invalid: true }, { networkType: 'TESTNET' }, { specs: {} },
+      { entityKind: kind === 'WALLET' ? 'VAULT' : 'WALLET' },
+      ...(kind === 'VAULT' ? [{ archived: true }] : [{ type: 'PRE_MIX' }]),
+    ]) {
+      store(change && { ...sender, ...change });
+      proceed(tree);
+      assert.equal(f.actions.length, 0, JSON.stringify(change));
+      assert.equal(f.notices.pop(), translations.wallet.walletUnavailable);
+      assert.equal(views(f.send({ params: { sender } }), 'src/components/KeeperTextInput').length, 0);
+    }
+  });
+}
+
+test('invalidated managed sender cannot be read or replaced by the same ID', () => {
+  const f = fixture();
+  let valid = true;
+  let invalidReads = 0;
+  const sender = new Proxy(f.wallet, {
+    get(row, field) {
+      if (field === 'isValid') return () => valid;
+      if (!valid) invalidReads++;
+      return row[field];
+    },
+  });
+  const tree = externalSend(f, { sender });
+  valid = false;
+  proceed(tree);
+  assert.equal(f.actions.length, 0);
+  assert.equal(views(f.send({ params: { sender } }), 'src/components/KeeperTextInput').length, 0);
+  assert.equal(invalidReads, 0);
+});
+
+test('current watch-only wallet blocks a stale spendable route and a retained tap', () => {
+  const f = fixture();
+  const params = { sender: f.wallet };
+  const tree = externalSend(f, params);
+  f.rows = [{ ...f.wallet, specs: { ...f.wallet.specs, xpriv: undefined } }];
+  proceed(tree);
+  assert.equal(f.actions.length, 0);
+  assert.equal(f.notices.pop(), translations.error.cannotSendViaWatchOnly);
+  f.send({ params });
+  assert.equal(f.actions[0].name, 'Back');
+});
+
+test('a deleted sender cannot advance from the pending vault health modal', () => {
+  const f = fixture();
+  const target = vault(f, 'target');
+  f.vaults = [target];
+  const screen = () => f.send({ params: { sender: f.wallet, internalRecipientWallet: target } });
+  screen();
+  health(screen()).setPendingHealthCheckCount(1);
+  proceed(screen());
+  const modal = health(screen());
+  assert.ok(modal.showHealthCheckModal);
+  f.rows = [];
+  modal.primaryButtonCallback();
+  assert.equal(f.actions.length, 0);
+  assert.equal(f.lookups, 0);
+});
+
+test('VaultDetails sync modal follows focus to Send and back', () => {
+  const f = fixture();
+  const mocks = f.mocks;
+  let focused = true;
+  mocks['@react-navigation/native'].useIsFocused = () => focused;
+  mocks['src/services/electrum/client'] = { ELECTRUM_CLIENT: { isClientConnected: true } };
+  mocks['src/hooks/useVault'].default = () => ({ activeVault: vault(f, 'source') });
+  mocks['src/hooks/useWalletAsset'].default = () => ({
+    getWalletIcon() {}, getWalletTags() {}, getWalletCardGradient() {},
+  });
+  Object.assign(f.state, { vault: {}, cachedTxn: { snapshots: {} } });
+  Object.assign(mocks.react, {
+    useRef: (current) => ({ current }), useState: (value) => [value, () => {}],
+    useEffect() {}, useCallback: (fn) => fn, useMemo: (fn) => fn(),
+  });
+  const details = load('screens/Vault/VaultDetails', mocks).default;
+  const path = 'components/AppActivityIndicator/ActivityIndicatorView';
+  const loader = load(path, mocks).default;
+  const modal = () => loader(views(details({ route: { params: { vaultId: 'source' } } }), 'src/' + path)[0]);
+  assert.equal(modal(), null);
+  f.state.wallet.walletSyncing.source = true;
+  assert.equal(modal().props.isOpen, true);
+  focused = false;
+  assert.equal(modal(), null);
+  focused = true;
+  assert.equal(modal().props.isOpen, true);
+});
+
+function archivedWithdrawal() {
+  const f = fixture();
+  const selectedUTXOs = [{ txId: 'remaining', vout: 0, value: 7000, address: 'fixture' }];
+  const sender = { ...vault(f, 'archived'), archived: true };
+  sender.specs = { ...sender.specs, confirmedUTXOs: selectedUTXOs };
+  f.vaults = [structuredClone(sender)];
+  return { f, sender, selectedUTXOs };
+}
+
+test('archived vault withdrawal retains the exact explicit selection and current sender', () => {
+  const { f, sender, selectedUTXOs } = archivedWithdrawal();
+  const tree = externalSend(f, { sender, selectedUTXOs });
+  assert.deepEqual(f.entry, sender);
+  f.vaults[0].presentationData.name = 'Current archive';
+  f.expired = true;
+  proceed(tree);
+  assert.equal(f.actions.length, 0);
+  assert.equal(f.notices.pop(), translations.error.sendSyncRetry);
+  f.expired = false;
+  proceed(tree);
+  assert.equal(f.actions.length, 1);
+  const { name, params } = f.actions[0];
+  assert.equal(name, 'AddSendAmount');
+  assert.deepEqual(params.sender, f.vaults[0]);
+  assert.equal(params.selectedUTXOs, selectedUTXOs);
+  assert.equal(params.totalUtxosAmount, 7000);
+});
+
+test('archived withdrawal fails closed on reinstatement, deletion or a changed source', () => {
+  const { f, sender, selectedUTXOs } = archivedWithdrawal();
+  const params = { sender, selectedUTXOs };
+  const tree = externalSend(f, params);
+  for (const change of [
+    null, { archived: false }, { invalid: true }, { networkType: 'TESTNET' },
+    { entityKind: 'WALLET' }, { id: 'replacement' },
+  ]) {
+    f.vaults = change ? [{ ...sender, ...change }] : [];
+    proceed(tree);
+    assert.equal(f.actions.length, 0);
+    assert.equal(f.notices.pop(), translations.wallet.walletUnavailable);
+    assert.equal(views(f.send({ params }), 'src/components/KeeperTextInput').length, 0);
+  }
+});
+
+test('a live route cannot follow its vault into archival during Send', () => {
+  const { f, sender, selectedUTXOs } = archivedWithdrawal();
+  sender.archived = false;
+  f.vaults = [sender];
+  const params = { sender, selectedUTXOs };
+  const tree = externalSend(f, params);
+  sender.archived = true;
+  proceed(tree);
+  assert.equal(f.actions.length, 0);
+  assert.equal(f.notices.pop(), translations.wallet.walletUnavailable);
+  assert.equal(views(f.send({ params }), 'src/components/KeeperTextInput').length, 0);
+});
+
+test('an archived withdrawal cannot select another archived vault as recipient', () => {
+  const { f, sender, selectedUTXOs } = archivedWithdrawal();
+  const target = { ...sender, id: 'archived-target' };
+  f.vaults.push(target);
+  const params = { sender, selectedUTXOs, internalRecipientWallet: target };
+  f.send({ params });
+  proceed(f.send({ params }));
   assert.equal(f.lookups, 0);
   assert.equal(f.actions.length, 0);
   assert.equal(f.notices.pop(), translations.wallet.walletUnavailable);

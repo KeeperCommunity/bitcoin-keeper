@@ -19,7 +19,7 @@ function fixture(hasCreds = true) {
     login: { hasCreds, loading: { storingCreds: false } },
     settings: { loginMethod: 'PIN' }, account: { allAccounts: [] }, storage: { appId: null },
   };
-  const translations = { common: { back: 'Back', cancel: 'Cancel', continue: 'Continue' }, login: {}, error: {} };
+  const translations = { common: { back: 'Back', cancel: 'Cancel', continue: 'Continue' }, login: { resumePasscodeSetup: 'Cold unlock guidance' }, error: {} };
   const context = React.createContext({ translations });
   const nativeBase = { Box: 'Box', StatusBar: 'StatusBar',
     Modal: { Header: 'Modal.Header', Body: 'Modal.Body' }, useColorMode: () => ({ colorMode: 'light' }) };
@@ -80,6 +80,15 @@ function fixture(hasCreds = true) {
       await renderer.act(async () => { for (let i = 0; i < 8; i++) press('1'); });
       await renderer.act(async () => view.root.findByType('src/components/Buttons').props.primaryCallback());
     },
+    async fail(recover) {
+      state.login.loading.storingCreds = false;
+      await renderer.act(async () => {
+        writes[0]('failed', recover);
+        view.update(screen());
+      });
+    },
+    guidance() { return view.root.findAllByProps({ accessibilityRole: 'alert' }).map(node => node.props.children); },
+    pads() { return view.root.findAllByType('src/components/AppNumPad/KeyPadView'); },
     async succeed() {
       state.login.loading.storingCreds = false;
       state.login.hasCreds = true;
@@ -186,3 +195,23 @@ test('A session change during biometric dismissal invalidates Cancel', async () 
     assert.deepEqual(f.calls, []);
   } finally { await f.unmount(); }
 });
+
+for (const recover of [true, false]) {
+  test('settle PIN failure after native hide, recovery=' + recover, async () => {
+    const f = fixture(false);
+    await f.mount();
+    try {
+      await f.openReminder();
+      await renderer.act(async () => f.reminder().props.buttonCallback());
+      const hidden = f.native().props.onModalHide;
+      await f.fail(recover);
+      assert.deepEqual(f.guidance(), []);
+      await renderer.act(async () => hidden());
+      assert.deepEqual(f.guidance(), recover ? ['Cold unlock guidance'] : []);
+      if (recover) assert.equal(f.pads().length, 0);
+      else assert.equal(f.pads()[0].props.disabled, false);
+      assert.deepEqual(f.calls, []);
+      assert.equal(f.writes.length, 1);
+    } finally { await f.unmount(); }
+  });
+}

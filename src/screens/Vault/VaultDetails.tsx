@@ -1,6 +1,6 @@
 import Text from 'src/components/KeeperText';
 import { Box, HStack, VStack, View, useColorMode } from '@gluestack-ui/themed-native-base';
-import { CommonActions, useNavigation } from '@react-navigation/native';
+import { CommonActions, useIsFocused, useNavigation } from '@react-navigation/native';
 import { FlatList, Pressable, RefreshControl, StyleSheet } from 'react-native';
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { hp, windowWidth, wp } from 'src/constants/responsive';
@@ -141,6 +141,7 @@ function TransactionList({
 type ScreenProps = NativeStackScreenProps<AppStackParams, 'VaultDetails'>;
 
 function VaultDetails({ navigation, route }: ScreenProps) {
+  const isFocused = useIsFocused();
   const { colorMode } = useColorMode();
   const { translations } = useContext(LocalizationContext);
   const { vault: vaultTranslation, common } = translations;
@@ -688,7 +689,7 @@ function VaultDetails({ navigation, route }: ScreenProps) {
         onError={(err) => showToast(err, <ToastErrorIcon />)}
         onCancel={() => {}}
       />
-      <ActivityIndicatorView visible={syncing || loadingMiniscript} showLoader />
+      <ActivityIndicatorView visible={isFocused && (syncing || loadingMiniscript)} showLoader />
     </Box>
   );
 }

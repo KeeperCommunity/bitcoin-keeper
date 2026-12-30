@@ -215,6 +215,7 @@
     "continueOffline": "Continue offline",
     "lockedOutOfApp": " You will be locked out of the app if you forget your passcode and will have to recover it using the Recovery Key.",
     "rememberPasscode": "Remember your passcode",
+    "resumePasscodeSetup": "Setup was interrupted. Your passcode may already be saved. Fully close Keeper and reopen it. On the unlock screen, cancel any biometric prompt and enter the passcode you just created. Do not uninstall Keeper or clear its data.",
     "savingPasscode": "Saving passcode…",
     "storingDeviceSecure": "Storing the devices securely is an important responsibility. Please ensure their safety and accessibility. Losing them may lead to permanent loss of your bitcoin.",
     "enableBiometric": "Enable Biometric Authentication",

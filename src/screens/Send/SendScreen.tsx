@@ -46,7 +46,6 @@ import useToastMessage from 'src/hooks/useToastMessage';
 import ToastErrorIcon from 'src/assets/images/toast_error.svg';
 import { checkedAddress } from 'src/screens/Recieve/checkedAddress';
 import { UTXO } from 'src/services/wallets/interfaces';
-import idx from 'idx';
 import Buttons from 'src/components/Buttons';
 import LoginMethod from 'src/models/enums/LoginMethod';
 import useIsSmallDevices from 'src/hooks/useSmallDevices';
@@ -69,37 +68,108 @@ import ThemedColor from 'src/components/ThemedColor/ThemedColor';
 import HexagonIcon from 'src/components/HexagonIcon';
 import { useSendRefresh } from './useSendRefresh';
 
-function SendScreen({ route }: { route: { params?: { sender?: Wallet | Vault } } }) {
-  const sender: Wallet | Vault = route?.params?.sender;
+type Sender = Wallet | Vault;
+
+// A managed route object can change along with the stored row. Capture just
+// the original identity and archive state, never a reference to the live object.
+function senderKey(sender: Sender & { isValid?: () => boolean }) {
+  try {
+    if (!sender || (sender.isValid && !sender.isValid())) return null;
+    const { id, entityKind, networkType } = sender;
+    if (!id || !networkType) return null;
+    if (entityKind !== EntityKind.WALLET && entityKind !== EntityKind.VAULT) return null;
+    return JSON.stringify([
+      id,
+      entityKind,
+      networkType,
+      entityKind === EntityKind.VAULT && (sender as Vault).archived,
+    ]);
+  } catch {
+    return null;
+  }
+}
+
+function readSender(
+  realm: ReturnType<typeof useRealm>,
+  requested: Sender,
+  network: Sender['networkType'],
+  originalKey: string
+): Sender | null {
+  try {
+    if (!originalKey || senderKey(requested) !== originalKey || realm.isClosed) return null;
+    const { id, entityKind, networkType } = requested;
+    if (!network || networkType !== network) return null;
+    const schema = entityKind === EntityKind.WALLET ? RealmSchema.Wallet : RealmSchema.Vault;
+    const row = realm.objectForPrimaryKey(schema, id);
+    if (!row?.isValid()) return null;
+    const current = getJSONFromRealmObject(row) as unknown as Sender;
+    if (
+      // Existing archived vaults may withdraw, but changing archive state invalidates Send.
+      senderKey(current) !== originalKey ||
+      !Number.isFinite(current.specs?.balances?.confirmed) ||
+      !Number.isFinite(current.specs?.balances?.unconfirmed)
+    ) {
+      return null;
+    }
+    if (entityKind === EntityKind.WALLET) {
+      if (current.type !== WalletType.DEFAULT && current.type !== WalletType.IMPORTED) return null;
+    } else if (!(current as Vault).scheme?.m) {
+      return null;
+    }
+    return current;
+  } catch {
+    // A closed Realm or invalidated object cannot supply a sender.
+    return null;
+  }
+}
+
+const watchOnly = (sender: Sender) =>
+  sender.entityKind === EntityKind.WALLET && !(sender as Wallet).specs.xpriv;
+
+function SendScreen({ route }: { route: { params?: { sender?: Sender } } }) {
   const { translations } = useContext(LocalizationContext);
   const network = useAppSelector((state) => state.settings.bitcoinNetworkType);
   const { wallets } = useWallets({ getAll: true });
-  if (
-    !sender?.id ||
-    ![EntityKind.WALLET, EntityKind.VAULT].includes(sender.entityKind) ||
-    !network ||
-    sender.networkType !== network ||
-    !sender.specs?.balances ||
-    (sender.entityKind === EntityKind.WALLET && !wallets.some((item) => item.id === sender.id))
-  ) {
+  const { allVaults: vaults } = useVault({});
+  const realm = useRealm();
+  const requested = route?.params?.sender;
+  const originalKey = useRef(senderKey(requested)).current;
+  const sender = readSender(realm, requested, network, originalKey);
+  if (!sender) {
     return (
       <ScreenWrapper>
         <WalletHeader title={translations.wallet.walletUnavailable} />
       </ScreenWrapper>
     );
   }
-  return <SendContent key={sender.id} route={route} wallets={wallets} />;
+  return (
+    <SendContent
+      key={originalKey}
+      route={route}
+      sender={sender}
+      wallets={wallets}
+      vaults={vaults}
+    />
+  );
 }
 
-function SendContent({ route, wallets }: { route: any; wallets: Wallet[] }) {
+function SendContent({
+  route,
+  sender,
+  wallets,
+  vaults,
+}: {
+  route: any;
+  sender: Sender;
+  wallets: Wallet[];
+  vaults: Vault[];
+}) {
   const { colorMode } = useColorMode();
   const navigation = useNavigation();
   const { showToast } = useToastMessage();
   const dispatch = useDispatch();
-  const { allVaults: vaults } = useVault({});
   const allWallets = useMemo(() => [...wallets, ...vaults], [wallets, vaults]);
   const {
-    sender,
     selectedUTXOs = [],
     parentScreen,
     isSendMax,
@@ -112,7 +182,6 @@ function SendContent({ route, wallets }: { route: any; wallets: Wallet[] }) {
     miniscriptSelectedSatisfier = null,
     selectedWalletIdFromSelection = null,
   } = route.params as {
-    sender: Wallet | Vault;
     selectedUTXOs?: UTXO[];
     parentScreen?: string;
     isSendMax?: boolean;
@@ -197,33 +266,29 @@ function SendContent({ route, wallets }: { route: any; wallets: Wallet[] }) {
     return () => reset.cancel();
   }, []);
 
+  const isWatchOnly = watchOnly(sender);
+  const migrationId =
+    sender.entityKind === EntityKind.VAULT && (sender as Vault).isMigrating
+      ? (sender as Vault).archivedId
+      : null;
+
+  // Refreshing the sender snapshot must not reset a selection or dismiss a health check.
   useEffect(() => {
-    if (sender.entityKind === EntityKind.WALLET) {
-      // disabling send flow for watch-only wallets
-      const isWatchOnly = !idx(sender as Wallet, (_) => _.specs.xpriv);
-      if (isWatchOnly) {
-        showToast(errorTranslation.cannotSendViaWatchOnly, <ToastErrorIcon />);
-        navigation.goBack();
+    if (isWatchOnly) {
+      showToast(errorTranslation.cannotSendViaWatchOnly, <ToastErrorIcon />);
+      navigation.goBack();
+    }
+    if (migrationId) {
+      const newVault = vaults
+        .slice()
+        .reverse()
+        .find((vault) => eligible(vault) && vault.archivedId === migrationId);
+      if (newVault) {
+        showToast(errorTranslation.automaticallySelected);
+        handleSelectWallet(newVault);
       }
     }
-    if (sender.entityKind === EntityKind.VAULT) {
-      if ((sender as Vault).isMigrating) {
-        const newVault = vaults
-          .slice()
-          .reverse()
-          .find(
-            (vault) =>
-              eligible(vault) &&
-              !!vault.archivedId &&
-              vault.archivedId === (sender as Vault).archivedId
-          );
-        if (newVault) {
-          showToast(errorTranslation.automaticallySelected);
-          handleSelectWallet(newVault);
-        }
-      }
-    }
-  }, [sender]);
+  }, [isWatchOnly, migrationId]);
 
   useEffect(() => {
     if (!internalRecipientWallet) return;
@@ -265,7 +330,7 @@ function SendContent({ route, wallets }: { route: any; wallets: Wallet[] }) {
     setSelectedWallet(activeSelection.current);
   };
 
-  const navigateToNext = (address: string, amount?: string, recipient?: Wallet | Vault) => {
+  const navigateToNext = (current: Sender, address: string, amount?: string, recipient?: Sender) => {
     if (!entry.ownsAttempt()) {
       showToast(errorTranslation.sendSyncRetry, <ToastErrorIcon />);
       return;
@@ -284,7 +349,7 @@ function SendContent({ route, wallets }: { route: any; wallets: Wallet[] }) {
 
     navigation.dispatch(
       StackActions.push('AddSendAmount', {
-        sender,
+        sender: current,
         internalRecipients,
         address,
         amount,
@@ -369,17 +434,17 @@ function SendContent({ route, wallets }: { route: any; wallets: Wallet[] }) {
     }
   };
 
-  const validateAddress = (info: string) => {
+  const validateAddress = (info: string, current: Sender) => {
     info = info.trim();
     let { type: paymentInfoKind, address, amount } = WalletUtilities.addressDiff(info, network);
     amount = satsEnabled ? Math.trunc(amount * 1e8) : amount;
 
     switch (paymentInfoKind) {
       case PaymentInfoKind.ADDRESS:
-        navigateToNext(address, amount ? amount.toString() : null, null);
+        navigateToNext(current, address, amount ? amount.toString() : null, null);
         break;
       case PaymentInfoKind.PAYMENT_URI:
-        navigateToNext(address, amount ? amount.toString() : null, null);
+        navigateToNext(current, address, amount ? amount.toString() : null, null);
         break;
       default:
         Keyboard.dismiss();
@@ -387,11 +452,21 @@ function SendContent({ route, wallets }: { route: any; wallets: Wallet[] }) {
     }
   };
   const handleProceed = (skipHealthCheck = false) => {
+    if (!entry.ownsAttempt()) {
+      showToast(errorTranslation.sendSyncRetry, <ToastErrorIcon />);
+      return;
+    }
+    // A write may precede the next render, including while the health modal is open.
+    const current = readSender(realm, route?.params?.sender, sender.networkType, senderKey(sender));
+    if (!current) {
+      showToast(walletTranslation.walletUnavailable, <ToastErrorIcon />);
+      return;
+    }
+    if (watchOnly(current)) {
+      showToast(errorTranslation.cannotSendViaWatchOnly, <ToastErrorIcon />);
+      return;
+    }
     if (selectedWallet) {
-      if (!entry.ownsAttempt()) {
-        showToast(errorTranslation.sendSyncRetry, <ToastErrorIcon />);
-        return;
-      }
       const recipient = currentRecipient(selectedWallet);
       if (!recipient) {
         showToast(walletTranslation.walletUnavailable, <ToastErrorIcon />);
@@ -409,11 +484,11 @@ function SendContent({ route, wallets }: { route: any; wallets: Wallet[] }) {
           showToast(walletTranslation.walletUnavailable, <ToastErrorIcon />);
           return;
         }
-        navigateToNext(address, null, recipient);
+        navigateToNext(current, address, null, recipient);
       }
     } else if (paymentInfo) {
       try {
-        validateAddress(paymentInfo);
+        validateAddress(paymentInfo, current);
       } catch (error) {
         showToast(errorTranslation.invalidBitCoinAddress, <ToastErrorIcon />);
       }

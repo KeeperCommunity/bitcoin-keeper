@@ -18,7 +18,7 @@ import { setIsInitialLogin } from 'src/store/reducers/login';
 import Buttons from 'src/components/Buttons';
 import PinDotView from 'src/components/AppPinInput/PinDotView';
 import ReactNativeBiometrics from 'react-native-biometrics';
-import { captureCredentialMutation } from 'src/storage/secure-store';
+import { canRetrySetup, captureCredentialMutation } from 'src/storage/secure-store';
 import { currentBackupAccountSession } from 'src/services/backup/transport';
 import LoginMethod from 'src/models/enums/LoginMethod';
 import useToastMessage from 'src/hooks/useToastMessage';
@@ -32,7 +32,7 @@ enum PasscodeStages {
   CONFIRM = 'CONFIRM',
 }
 
-type Step = 'edit' | 'reminder' | 'saving' | 'biometric' | 'skip' | 'enroll' | 'done';
+type Step = 'edit' | 'reminder' | 'saving' | 'biometric' | 'skip' | 'enroll' | 'recover' | 'done';
 
 export default function CreatePin(props) {
   const { navigation } = props;
@@ -59,7 +59,7 @@ export default function CreatePin(props) {
     return true;
   };
   const [reminderHidden, setReminderHidden] = useState(true);
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState<{ message: string; recover: boolean } | null>(null);
   const attempt = useRef(0);
   const { oldPasscode, isForgot = false } = props.route.params || {};
   const dispatch = useAppDispatch();
@@ -76,7 +76,10 @@ export default function CreatePin(props) {
   const isConfirmComplete = confirmPin.length === 4;
   const isPinMatch = isConfirmComplete && createPin === confirmPin;
   const saving = !!loading?.storingCreds || (step === 'saving' && session === activeSession);
-  const locked = saving || step !== 'edit' || !reminderHidden || hasCreds;
+  const pending = useAppSelector((state) => state.account.tempDetails);
+  const [checked, setChecked] = useState<typeof pending>(null);
+  const checking = !!pending?.setupId && !pending.unwritten && checked !== pending && !hasCreds;
+  const locked = checking || saving || step !== 'edit' || !reminderHidden || hasCreds;
 
   useLayoutEffect(() => {
     mounted.current = true;
@@ -91,9 +94,23 @@ export default function CreatePin(props) {
     phaseRef.current = { step: 'edit' };
     setPhase(phaseRef.current);
     setPinState({ value: '', stage: PasscodeStages.CREATE });
-    setNotice('');
+    setNotice(null);
+    setChecked(null);
     setSession(activeSession);
   }, [session, activeSession, hasCreds, loading?.storingCreds]);
+
+  // A remount can miss the writer's callback. Check only the staged service,
+  // after any outstanding native write, before enabling another submission.
+  useEffect(() => {
+    if (!checking || !pending?.setupId || saving || step !== 'edit' || !isCurrent()) return undefined;
+    let current = true;
+    canRetrySetup(pending).then((empty) => {
+      if (!current || !isCurrent()) return;
+      if (empty) setChecked(pending);
+      else move('edit', 'recover');
+    });
+    return () => { current = false; };
+  }, [checking, pending, saving, step, session, activeSession]);
 
   const { loginMethod }: { loginMethod: LoginMethod } = useAppSelector((state) => state.settings);
   const { allAccounts } = useAppSelector((state) => state.account);
@@ -107,8 +124,13 @@ export default function CreatePin(props) {
     // Storage can settle before the native reminder finishes closing.
     if (!reminderHidden || !isCurrent()) return;
     if (notice) {
-      showToast(notice);
-      setNotice('');
+      setNotice(null);
+      if (notice.recover && !hasCreds) {
+        setPinState({ value: '', stage: PasscodeStages.CREATE });
+        move('saving', 'recover');
+        return;
+      }
+      showToast(notice.message);
       if (!hasCreds) move('saving', 'edit');
     }
     const resuming = step === 'edit' && resumeSession.current === session;
@@ -182,15 +204,16 @@ export default function CreatePin(props) {
 
   const handleNext = () => {
     if (!isPinMatch || saving || !move('reminder', 'saving')) return;
+    setChecked(null);
     const id = ++attempt.current;
     dispatch(setIsInitialLogin(true));
     dispatch(
       storeCreds(
         createPin,
-        (message: string) => {
+        (message: string, recover = false) => {
           if (!isCurrent() || id !== attempt.current) return;
           attempt.current++;
-          setNotice(message);
+          setNotice({ message, recover });
         },
         !!isForgot
       )
@@ -267,6 +290,18 @@ export default function CreatePin(props) {
       }, 2000);
     }
   };
+
+  if (step === 'recover' && session === activeSession) {
+    return (
+      <Box safeAreaTop style={styles.container} backgroundColor={slider_background}>
+        <Box style={styles.titleWrapper}>
+          <Text accessibilityRole="alert" color={login_text_color} style={styles.labelText}>
+            {login.resumePasscodeSetup}
+          </Text>
+        </Box>
+      </Box>
+    );
+  }
 
   return (
     <Box safeAreaTop testID="main" style={styles.container} backgroundColor={slider_background}>
