@@ -263,6 +263,9 @@ function* sendPhaseThreeWorker({
       ElectrumClient.resetCurrentPeerIndex();
       yield call(connectToNodeWorker, {
         originAppId, originBackupAccountSession, originBackupWriteIntent,
+        vaultBroadcast:
+          payload.wallet.entityKind === EntityKind.VAULT &&
+          !!isCurrent && !!canSubmit && !!onSubmitting && !!onSettled,
       });
     }
 
@@ -334,7 +337,8 @@ function* sendPhaseThreeWorker({
   } catch (err) {
     // A label failure cannot undo a successful transfer.
     if (completedTxid || (isCurrent && !isCurrent())) return;
-    if ([ELECTRUM_NOT_CONNECTED_ERR, ELECTRUM_NOT_CONNECTED_ERR_TOR].includes(err?.message)) {
+    // Guarded vault broadcasts report stopped or unknown through onSettled.
+    if (!onSettled && [ELECTRUM_NOT_CONNECTED_ERR, ELECTRUM_NOT_CONNECTED_ERR_TOR].includes(err?.message)) {
       yield put(setElectrumNotConnectedErr(err?.message));
     }
 

@@ -345,3 +345,21 @@ test('only vault broadcast preflight owns its failure notice, preserving diagnos
     }
   }
 });
+
+test('only a dedicated vault broadcast refresh owns its reconnect warning', async () => {
+  for (const kind of ['Wallet', 'Vault']) {
+    for (const sendAttempt of [undefined, 'fixture']) {
+      const f = refreshFixture(kind);
+      f.scope.ELECTRUM_CLIENT.isClientConnected = false;
+      f.scope.ElectrumClient.resetCurrentPeerIndex = () => {};
+      f.scope.setElectrumNotConnectedErr = (payload) => ({ type: 'notice', payload });
+      const calls = [];
+      f.scope.connectToNodeWorker = (request) => calls.push(!!request.vaultBroadcast);
+      const options = { hardRefresh: true, vaultBroadcast: true, sendAttempt };
+      await f.run('refreshWalletsWorker', {
+        payload: { wallets: f.collections[kind], options, requestId: sendAttempt },
+      });
+      assert.deepEqual(calls, [kind === 'Vault' && !!sendAttempt]);
+    }
+  }
+});

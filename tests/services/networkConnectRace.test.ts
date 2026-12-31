@@ -4,6 +4,7 @@ import { predefinedTestnetNodes } from '../../src/services/electrum/predefinedNo
 import { NetworkType } from '../../src/services/wallets/enums';
 import dbManager from '../../src/storage/realm/dbManager';
 import { RealmSchema } from '../../src/storage/realm/enum';
+import login, { shouldNotifyHome } from '../../src/store/reducers/login';
 import { connectToNodeWorker } from '../../src/store/sagas/network';
 
 let mockGeneration = 0;
@@ -79,6 +80,62 @@ describe('overlapping Electrum connection workers', () => {
     jest.clearAllMocks();
     (ElectrumClient.connect as jest.Mock).mockReset();
     (dbManager.getCollection as jest.Mock).mockReturnValue(mockNodes);
+  });
+
+  it.each(['returned', 'thrown'])(
+    'scopes a %s reconnect error to the vault screen',
+    async (kind) => {
+      let state = login(undefined, { type: 'init' });
+      const environment = {
+        getState: () => mockState,
+        dispatch: (action) => {
+          state = login(state, action);
+        },
+      };
+      const error = 'fixture offline';
+      (ElectrumClient.connect as jest.Mock).mockImplementation(() => {
+        if (kind === 'thrown') throw new Error(error);
+        return { connected: false, error, generation: mockGeneration };
+      });
+      await runSaga(environment, connectToNodeWorker, { vaultBroadcast: true }).toPromise();
+      expect(state.electrumClientConnectionStatus).toMatchObject({
+        failed: true,
+        success: false,
+        error,
+      });
+      expect(shouldNotifyHome(state.electrumClientConnectionStatus)).toBe(false);
+      await runSaga(environment, connectToNodeWorker).toPromise();
+      expect(state.electrumClientConnectionStatus).toMatchObject({ failed: true, error });
+      expect(shouldNotifyHome(state.electrumClientConnectionStatus)).toBe(true);
+      (ElectrumClient.connect as jest.Mock).mockImplementation(() => ({
+        connected: true,
+        connectedTo: 'fixture',
+        generation: mockGeneration,
+      }));
+      await runSaga(environment, connectToNodeWorker, { vaultBroadcast: true }).toPromise();
+      expect(state.electrumClientConnectionStatus).toMatchObject({
+        success: true,
+        failed: false,
+        connectedTo: 'fixture',
+      });
+    }
+  );
+
+  it.each(['stale', 'cancelled'])('ignores a %s vault reconnect failure', async (kind) => {
+    const pending = deferred();
+    (ElectrumClient.connect as jest.Mock).mockReturnValue(pending.promise);
+    const dispatch = jest.fn();
+    const task = runSaga({ dispatch, getState: () => mockState }, connectToNodeWorker, {
+      vaultBroadcast: true,
+    });
+    expect(ElectrumClient.connect).toHaveBeenCalledTimes(1);
+    if (kind === 'stale') mockRealmAppId = 'account-b';
+    else task.cancel();
+    pending.resolve({ connected: false, error: 'late', generation: mockGeneration });
+    await task.toPromise();
+    expect(dispatch.mock.calls.map(([action]) => action.type)).toEqual([
+      'login/electrumClientConnectionInitiated',
+    ]);
   });
 
   it('does not publish a late result from the older worker', async () => {

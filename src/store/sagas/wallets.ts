@@ -940,6 +940,11 @@ function* refreshWalletsWorker({
     if (!ELECTRUM_CLIENT.isClientConnected || !connectionMatchesScope) {
       ElectrumClient.resetCurrentPeerIndex();
       yield call(connectToNodeWorker, {
+        vaultBroadcast:
+          !!options.vaultBroadcast &&
+          !!requestId &&
+          options.sendAttempt === requestId &&
+          wallets[0].entityKind === EntityKind.VAULT,
         originAppId: sourceAppId,
         originBackupAccountSession: requestSession,
         originBackupWriteIntent,

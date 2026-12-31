@@ -35,11 +35,13 @@ let latestConnectWorker = 0;
 
 export function* connectToNodeWorker(
   action: {
+    vaultBroadcast?: boolean;
     originAppId?: string;
     originBackupAccountSession?: number;
     originBackupWriteIntent?: BackupWriteIntent;
   } = {}
 ) {
+  const failureScope = action.vaultBroadcast ? { vaultBroadcast: true } : {};
   let workerId = latestConnectWorker;
   let appId: string;
   let bitcoinNetworkType: NetworkType;
@@ -229,7 +231,9 @@ export function* connectToNodeWorker(
       yield put(electrumClientConnectionExecuted({ successful: connected, connectedTo }));
     } else {
       if (!connectionIsCurrent()) return;
-      yield put(electrumClientConnectionExecuted({ successful: connected, error }));
+      yield put(
+        electrumClientConnectionExecuted({ successful: connected, error, ...failureScope })
+      );
     }
     if (!connectionIsCurrent()) return;
     yield put(fetchFeeRates());
@@ -244,6 +248,7 @@ export function* connectToNodeWorker(
     yield put(
       electrumClientConnectionExecuted({
         successful: false,
+        ...failureScope,
         error: err?.message || 'Unable to connect to Electrum server',
       })
     );
