@@ -69,7 +69,11 @@ function render() {
 function complete(success = true) {
   const { wallets, requestId, options } =
     mockDispatch.mock.calls[mockDispatch.mock.calls.length - 1][0].payload;
-  expect(options).toEqual({ hardRefresh: true, sendAttempt: guard.attempt });
+  expect(options).toEqual({
+    hardRefresh: true,
+    sendAttempt: guard.attempt,
+    ...(fixtureProps.mode === 'broadcast' && { vaultBroadcast: true }),
+  });
   const lease = acquireWalletRefresh('a', 'TESTNET', wallets, options, mockSession);
   lease.complete(success);
   mockState.wallet.refreshRequests[requestId] = success ? 'success' : 'failure';
@@ -167,6 +171,24 @@ test('old callbacks cannot approve another wallet, session, network or draft', (
   fixtureProps.sender = { ...sender, id: 'other' };
   render();
   expect(old.check()).toBe(false);
+});
+
+test.each(['broadcast', 'entry', 'new', 'cached'])('%s refresh failure stays local to its owner', (mode) => {
+  const { error } = require('src/context/Localization/language/en.json');
+  fixtureProps.mode = mode;
+  fixtureProps.priority = TxPriority.LOW;
+  render();
+  if (mode !== 'new') act(() => guard.retry());
+  mockToast.mockClear();
+  complete(false);
+  expect(mockToast.mock.calls).toEqual([
+    [mode === 'broadcast' ? error.vaultBroadcastSyncFailed : error.sendSyncRetry],
+  ]);
+  expect(guard.ready).toBe(false);
+  act(() => guard.retry());
+  mockSession++;
+  complete(false);
+  expect(mockToast).toHaveBeenCalledTimes(1);
 });
 
 test('cached signing works offline, broadcast refresh is explicit and never dispatches a send', () => {

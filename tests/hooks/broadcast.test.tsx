@@ -138,6 +138,7 @@ test('an abandoned claim cannot mark a newer attempt as submitted', () => {
   });
   expect(() => old.onSubmitting()).toThrow('SEND_REFRESH_REQUIRED');
   act(() => old.onSettled());
+  expect(abort).not.toHaveBeenCalled();
   expect(retry.canSubmit()).toBe(true);
   act(() => retry.onSettled());
   expect(screen.locked()).toBe(false);
@@ -178,6 +179,7 @@ test('only the submitted draft can complete while blurred, once, without a retry
   });
   expect(screen.busy).toBe(false);
   focus(true);
+  expect(abort).not.toHaveBeenCalled();
   expect(screen.txid).toBe('ours');
   expect(screen.claim()).toBeNull();
   expect(mockTransfer).toHaveBeenCalledTimes(1);
@@ -224,6 +226,7 @@ test('unconfirmed transfer outcome stays locked across remount', async () => {
 test('returning offline from reconnect aborts before transfer and permits retry', () => {
   ELECTRUM_CLIENT.isClientConnected = false;
   start();
+  expect(screen.unknown).toBe(false);
   expect(mockConnect).toHaveBeenCalledTimes(1);
   expect(mockTransfer).not.toHaveBeenCalled();
   expect(screen.busy).toBe(false);

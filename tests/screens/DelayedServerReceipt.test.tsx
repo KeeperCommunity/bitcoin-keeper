@@ -12,6 +12,7 @@ import send, { updatePSBTEnvelops } from 'src/store/reducers/send_and_receive';
 
 const mockServer = jest.fn();
 const mockToast = jest.fn();
+const mockBroadcast = jest.fn();
 const mockActions = jest.fn();
 let mockState, mockVault, mockSession, mockOwner, mockLocked;
 function mockDispatch(action) {
@@ -50,7 +51,7 @@ jest.mock('src/hooks/useSignerMap', () => () => ({
 }));
 jest.mock('src/hooks/useToastMessage', () => () => ({ showToast: mockToast }));
 jest.mock('src/screens/SignTransaction/useBroadcast', () => ({
-  useBroadcast: () => ({ sameDraft: () => false, locked: () => mockLocked }),
+  useBroadcast: (...args) => mockBroadcast(...args),
 }));
 jest.mock('src/screens/Send/useSendRefresh', () => ({ useSendRefresh: () => ({}) }));
 jest.mock('@react-navigation/native', () => ({
@@ -133,6 +134,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   mockSession = 1;
   mockLocked = false;
+  mockBroadcast.mockReturnValue({ sameDraft: () => false, locked: () => mockLocked });
   mockOwner = 'owner';
   const network = 'TESTNET';
   mockVault = {
@@ -178,6 +180,31 @@ beforeEach(() => {
   });
 });
 afterEach(() => act(() => tree.unmount()));
+
+test('only an unresolved handoff warns about duplicate payments on the active draft', () => {
+  const { error } = require('src/context/Localization/language/en.json');
+  const abort = mockBroadcast.mock.calls[0][3];
+  abort();
+  expect(mockToast.mock.calls[0][0]).toBe(error.vaultBroadcastStopped);
+
+  function renderOutcome(focused: boolean, current: boolean) {
+    mockBroadcast.mockReturnValue({
+      focused,
+      unknown: true,
+      sameDraft: () => current,
+      locked: () => true,
+    });
+    act(() => tree.update(<SignTransactionScreen />));
+  }
+  renderOutcome(true, false);
+  renderOutcome(false, true);
+  expect(mockToast).toHaveBeenCalledTimes(1);
+  renderOutcome(true, true);
+  expect(mockToast.mock.calls.map(([message]) => message)).toEqual([
+    error.vaultBroadcastStopped,
+    error.vaultBroadcastUnknown,
+  ]);
+});
 
 test('active request saves exactly once and remains cancellable under the original id', async () => {
   const pending = start();

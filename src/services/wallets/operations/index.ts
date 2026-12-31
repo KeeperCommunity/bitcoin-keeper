@@ -15,6 +15,7 @@ import ElectrumClient from 'src/services/electrum/client';
 import { isSignerAMF } from 'src/hardware';
 import idx from 'idx';
 import RestClient, { TorStatus } from 'src/services/rest/RestClient';
+import { currentBackupAccountSession } from 'src/services/backup/transport';
 import { hash256 } from 'src/utils/service-utilities/encryption';
 import { getKeyUID } from 'src/utils/utilities';
 import { isTestnet } from 'src/constants/Bitcoin';
@@ -224,6 +225,36 @@ function utxoArraysAreEqual(arr1: InputUTXOs[], arr2: InputUTXOs[]): boolean {
   return true;
 }
 
+// Wallet snapshots are recreated on refresh. Storage replacement, authentication
+// and profile changes must each start a fresh set of verification fingerprints.
+const historySessions = new WeakMap<
+  object,
+  {
+    login: object;
+    session: number;
+    checks: Map<string, string>;
+  }
+>();
+const historyChecks = () => {
+  const { storage, login } = store.getState();
+  const session = currentBackupAccountSession();
+  if (!storage?.appId || !login?.loading) return new Map<string, string>();
+  const prior = historySessions.get(storage);
+  if (prior?.session === session && prior.login === login.loading) return prior.checks;
+  const checks = new Map<string, string>();
+  historySessions.set(storage, { login: login.loading, session, checks });
+  return checks;
+};
+
+// Per-refresh only. Accumulate discovery across pages before resolving any amounts.
+const historyScan = () => ({
+  matches: new Map<string, Set<string>>(),
+  found: new Set<string>(),
+  authoritative: new Set<string>(),
+  unspent: new Map<string, UTXO[]>(),
+  checks: historyChecks(),
+});
+
 export default class WalletOperations {
   public static getExternalInternalAddressAtIdx = (
     wallet: Wallet | Vault,
@@ -304,68 +335,71 @@ export default class WalletOperations {
     internalAddresses,
     txidToAddress
   ) => {
-    // popluate tx-inputs with addresses and values
-    if (!tx || typeof tx.txid !== 'string' || !Array.isArray(tx.vin) || !Array.isArray(tx.vout))
+    // Never infer a debit from a subset of the inputs or from inline vin hints.
+    if (typeof tx?.txid !== 'string') return undefined;
+    if (!Array.isArray(tx.vin) || !tx.vin.length || !Array.isArray(tx.vout) || !tx.vout.length)
       return undefined;
-    const inputs = tx.vin.map((input) => ({ ...input }));
-    for (let index = 0; index < tx.vin.length; index++) {
-      const input = inputs[index];
+    if (
+      tx.confirmations != null &&
+      (!Number.isSafeInteger(tx.confirmations) || tx.confirmations < 0)
+    )
+      return undefined;
+    const validOutput = (out, index, allowData = false) => {
+      const script = out?.scriptPubKey;
+      const addresses = script?.addresses;
 
-      const prevout = readHistoryPrevout(input);
-      if (!prevout) continue;
-      const inputTx = inputTxs?.[prevout.txid];
-      if (Array.isArray(inputTx?.vout)) {
-        const vout = inputTx.vout[prevout.vout];
-        if (
-          vout?.scriptPubKey &&
-          typeof vout.value === 'number' &&
-          (vout.scriptPubKey.addresses === undefined ||
-            Array.isArray(vout.scriptPubKey.addresses))
-        ) {
-          input.addresses = vout.scriptPubKey.addresses || [];
-          input.value = vout.value;
-        }
-      }
+      return (
+        (out?.n === undefined || out.n === index) &&
+        typeof out?.value === 'number' &&
+        out.value >= 0 &&
+        out.value <= 21000000 &&
+        Math.round(out.value * 1e8) / 1e8 === out.value &&
+        ((Array.isArray(addresses) &&
+          addresses.length === 1 &&
+          typeof addresses[0] === 'string' &&
+          addresses[0].length > 0 &&
+          !/\s/.test(addresses[0]) &&
+          (script.address === undefined || script.address === addresses[0])) ||
+          (script?.address === undefined &&
+            (addresses === undefined || (Array.isArray(addresses) && !addresses.length)) &&
+            ((allowData && script?.type === 'nulldata') ||
+              (['nonstandard', 'pubkey', 'multisig'].includes(script?.type) &&
+                typeof script.hex === 'string' &&
+                /^(?:[a-f0-9]{2})+$/i.test(script.hex)))))
+      );
+    };
+    const coinbase =
+      tx.vin.length === 1 &&
+      typeof tx.vin[0]?.coinbase === 'string' &&
+      tx.vin[0].coinbase.length > 0 &&
+      !('txid' in tx.vin[0]) &&
+      !('vout' in tx.vin[0]);
+    const inputs = [];
+    const seen = new Set<string>();
+    for (const vin of tx.vin) {
+      if (coinbase) break;
+      const prevout = readHistoryPrevout(vin);
+      if (!prevout) return undefined;
+      const key = `${prevout.txid}:${prevout.vout}`;
+      if (seen.has(key)) return undefined;
+      seen.add(key);
+      const parent = inputTxs?.[prevout.txid];
+      if (parent?.txid !== prevout.txid || !Array.isArray(parent.vout)) return undefined;
+      const out = parent.vout[prevout.vout];
+      if (!validOutput(out, prevout.vout)) return undefined;
+      inputs.push({ addresses: out.scriptPubKey.addresses || [], value: out.value });
     }
-
-    // calculate cumulative amount and transaction type
     const outputs = tx.vout;
-    const senderAddresses = [];
-    const recipientAddresses = [];
-
-    for (const input of inputs) {
-      if (input) {
-        if (input.addresses && input.addresses.length > 0) {
-          const inputAddress = input.addresses[0];
-          senderAddresses.push(inputAddress);
-        }
-      }
-    }
-
+    const senderAddresses = inputs.map((input) => input.addresses[0]).filter(Boolean);
+    const recipientAddresses: string[] = [];
     const walletOutputs: Array<{ address: string; valueSats: number }> = [];
-    for (const output of outputs) {
-      if (!output?.scriptPubKey?.addresses) continue; // OP_RETURN w/ no value(tx0)
-
-      if (output?.scriptPubKey?.addresses.length > 0) {
-        const outputAddress = output.scriptPubKey.addresses[0];
-        if (
-          externalAddresses[outputAddress] !== undefined ||
-          internalAddresses[outputAddress] !== undefined
-        ) {
-          if (
-            typeof output.value === 'number' &&
-            Number.isFinite(output.value) &&
-            output.value >= 0 &&
-            Number.isSafeInteger(Math.round(output.value * 1e8))
-          ) {
-            walletOutputs.push({
-              address: outputAddress,
-              valueSats: Math.round(output.value * 1e8),
-            });
-          }
-        }
-        recipientAddresses.push(outputAddress);
-      }
+    for (const [index, output] of outputs.entries()) {
+      if (!validOutput(output, index, true)) return undefined;
+      const address = output.scriptPubKey.addresses?.[0];
+      if (!address) continue;
+      recipientAddresses.push(address);
+      if (externalAddresses[address] !== undefined || internalAddresses[address] !== undefined)
+        walletOutputs.push({ address, valueSats: Math.round(output.value * 1e8) });
     }
 
     const { amount, fee, transactionType } = calculateHistoryAmounts(
@@ -374,7 +408,7 @@ export default class WalletOperations {
       externalAddresses,
       internalAddresses
     );
-    if (amount === undefined) return undefined;
+    if (amount === undefined || (!coinbase && fee === undefined)) return undefined;
 
     const transaction: Transaction = {
       txid: tx.txid,
@@ -398,108 +432,277 @@ export default class WalletOperations {
     externalAddresses: { [address: string]: number },
     internalAddresses: { [address: string]: number },
     network: bitcoinJS.Network,
-    assertCurrentScope?: () => void
+    assertCurrentScope?: () => void,
+    repair = false,
+    utxos: Record<string, UTXO[]> = {},
+    scan: ReturnType<typeof historyScan> | undefined = undefined
   ) => {
-    let transactions = wallet.specs.transactions;
     let lastUsedAddressIndex = wallet.specs.nextFreeAddressIndex - 1;
     let lastUsedChangeAddressIndex = wallet.specs.nextFreeChangeAddressIndex - 1;
     let totalExternalAddresses = wallet.specs.totalExternalAddresses;
 
-    const txidToIndex = {}; // transaction-id to index mapping(assists transaction updation)
-    for (let index = 0; index < transactions.length; index++) {
-      const transaction = transactions[index];
-      txidToIndex[transaction.txid] = index;
-    }
-
     assertCurrentScope?.();
-    const { txids, txidToAddress } = await ElectrumClient.syncHistoryByAddress(addresses, network);
-
-    let newTxids = txids.filter((txid) => {
-      const tx = wallet.specs.transactions.find((tx) => tx.txid === txid);
-      return !tx || tx.confirmations <= 6;
-    });
-    transactions = transactions.filter(
-      (tx) =>
-        txids.includes(tx.txid) ||
-        [...(tx?.senderAddresses || []), ...(tx?.recipientAddresses || [])].some(
-          (address) => !addresses.includes(address)
-        )
+    const { txids, txidToAddress, historyByAddress } = await ElectrumClient.syncHistoryByAddress(
+      addresses,
+      network
     );
-
     assertCurrentScope?.();
-    const txs = await ElectrumClient.getTransactionsById(newTxids);
+    const validId = (id: unknown): id is string =>
+      typeof id === 'string' && /^[a-f0-9]{64}$/i.test(id);
+    const { matches, found, authoritative, unspent, checks } = scan || historyScan();
+    for (const [address, coins] of Object.entries(utxos)) {
+      for (const coin of coins) {
+        if (!validId(coin.txId)) continue;
+        const id = coin.txId.toLowerCase();
+        if (!unspent.has(id)) unspent.set(id, []);
+        // Reject inconsistent address attribution even if the amount matches.
+        unspent.get(id).push(coin.address === address ? coin : { ...coin, address: '' });
+      }
+    }
+    const queried = new Set(addresses);
+    const owns = (a: string) =>
+      externalAddresses[a] !== undefined || internalAddresses[a] !== undefined;
 
-    // fetch input transactions(for new ones), in order to construct the inputs
-    const inputTxIds = [];
-    for (const txid in txs) {
-      if (txidToIndex[txid] !== undefined) continue; // transaction is already present(don't need to reconstruct using inputTxids)
-      if (!Array.isArray(txs[txid]?.vin)) continue;
-      for (const vin of txs[txid].vin) {
-        // Coinbase inputs and malformed outpoints have no previous transaction.
+    // Discovery is independent of prevout availability. One transaction can touch both chains.
+    const discover = (address: string) => {
+      if (externalAddresses[address] > lastUsedAddressIndex) {
+        lastUsedAddressIndex = externalAddresses[address];
+        totalExternalAddresses = Math.max(totalExternalAddresses, lastUsedAddressIndex + 2);
+      }
+      if (internalAddresses[address] > lastUsedChangeAddressIndex)
+        lastUsedChangeAddressIndex = internalAddresses[address];
+    };
+    const match = (id: string, address: string) => {
+      found.add(id);
+      if (!matches.has(id)) matches.set(id, new Set());
+      matches.get(id).add(address);
+      discover(address);
+    };
+    for (const address of queried) {
+      if (!owns(address)) continue;
+      const entries = historyByAddress?.[address];
+      if (Array.isArray(entries)) {
+        if (entries.every((entry) => validId(entry?.tx_hash))) authoritative.add(address);
+        for (const entry of entries) {
+          if (!validId(entry?.tx_hash)) continue;
+          match(entry.tx_hash.toLowerCase(), address);
+        }
+      }
+      if (
+        utxos[address]?.some(
+          (u) =>
+            validId(u.txId) &&
+            u.address === address &&
+            Number.isSafeInteger(u.vout) &&
+            u.vout >= 0 &&
+            Number.isSafeInteger(u.value) &&
+            u.value >= 0
+        )
+      )
+        discover(address);
+    }
+    for (const raw of txids) {
+      if (!validId(raw)) continue;
+      const id = raw.toLowerCase();
+      found.add(id);
+      const address = txidToAddress?.[raw] || txidToAddress?.[id];
+      if (queried.has(address) && owns(address)) match(id, address);
+    }
+    let hasNewUpdates =
+      lastUsedAddressIndex >= wallet.specs.nextFreeAddressIndex ||
+      lastUsedChangeAddressIndex >= wallet.specs.nextFreeChangeAddressIndex;
+    if (
+      scan &&
+      (totalExternalAddresses > wallet.specs.totalExternalAddresses ||
+        lastUsedChangeAddressIndex >= wallet.specs.nextFreeChangeAddressIndex)
+    ) {
+      return {
+        transactions: wallet.specs.transactions,
+        hasNewUpdates,
+        lastUsedAddressIndex,
+        lastUsedChangeAddressIndex,
+        totalExternalAddresses,
+      };
+    }
+
+    const cached = new Map<string, Transaction>();
+    for (const row of wallet.specs.transactions) {
+      const id = validId(row.txid) ? row.txid.toLowerCase() : row.txid;
+      const participants = [...(row.senderAddresses || []), ...(row.recipientAddresses || [])];
+      if (
+        found.has(id) ||
+        unspent.has(id) ||
+        !participants.length ||
+        participants.some((address) => !authoritative.has(address))
+      ) {
+        cached.set(id, id === row.txid ? row : { ...row, txid: id });
+        if (id !== row.txid) hasNewUpdates = true;
+      }
+    }
+    hasNewUpdates = hasNewUpdates || cached.size !== wallet.specs.transactions.length;
+
+    const key = (id: string) =>
+      hash256(JSON.stringify([wallet.networkType, wallet.id, id.toLowerCase()]));
+    const evidence = (row: Transaction) => {
+      const senders = row.senderAddresses || [];
+      const recipients = row.recipientAddresses || [];
+      return hash256(
+        JSON.stringify([
+          row.amount,
+          row.transactionType,
+          row.fee,
+          row.walletOutputs,
+          senders,
+          recipients,
+          senders.map(owns),
+          recipients.map(owns),
+          unspent
+            .get(row.txid.toLowerCase())
+            ?.map(({ address, vout, value }) => [address, vout, value]),
+        ])
+      );
+    };
+    const remember = (row: Transaction) => {
+      if (!(row.confirmations > 6)) return;
+      const fingerprint = key(row.txid);
+      if (!checks.has(fingerprint) && checks.size >= 4096)
+        checks.delete(checks.keys().next().value);
+      checks.set(fingerprint, evidence(row));
+    };
+    const pending = [...matches.keys()].filter((id) => {
+      const row = cached.get(id);
+      if (!row || !(row.confirmations > 6)) return true;
+      return repair && checks.get(key(id)) !== evidence(row);
+    });
+
+    const txs: Awaited<ReturnType<typeof ElectrumClient.getTransactionsById>> = {};
+    const requested = new Set(pending);
+    const fetchMissing = async (ids: string[]) => {
+      for (let i = 0; i < ids.length; i += 40) {
+        assertCurrentScope?.();
+        const batch = ids.slice(i, i + 40);
+        const result = await ElectrumClient.getTransactionsById(batch);
+        assertCurrentScope?.();
+        for (const id of batch) {
+          const detail = result[id] || result[id.toUpperCase()];
+          if (validId(detail?.txid) && detail.txid.toLowerCase() === id)
+            txs[id] = { ...detail, txid: id };
+        }
+      }
+    };
+    await fetchMissing(pending);
+    const parents = new Set<string>();
+    for (const id of pending) {
+      if (!Array.isArray(txs[id]?.vin)) continue;
+      for (const vin of txs[id].vin) {
         const prevout = readHistoryPrevout(vin);
-        if (prevout) inputTxIds.push(prevout.txid);
+        if (prevout && !requested.has(prevout.txid)) parents.add(prevout.txid);
       }
     }
-    assertCurrentScope?.();
-    const inputTxs = await ElectrumClient.getTransactionsById(inputTxIds);
+    await fetchMissing([...parents]);
 
-    let hasNewUpdates = false;
     const newTransactions: Transaction[] = [];
-    // construct a new or update an existing transaction
-    for (const txid in txs) {
-      let existingTx: Transaction;
-      if (txidToIndex[txid] !== undefined) existingTx = transactions[txidToIndex[txid]];
-
+    for (const txid of pending) {
+      const existingTx = cached.get(txid);
       const tx = txs[txid];
-
-      // update the last used address/change-address index
-      const address = txidToAddress[tx.txid];
-      if (externalAddresses[address] !== undefined) {
-        if (externalAddresses[address] > lastUsedAddressIndex) {
-          if (externalAddresses[address] >= wallet.specs.totalExternalAddresses - 1) {
-            totalExternalAddresses = externalAddresses[address] + 2;
-          }
-          lastUsedAddressIndex = externalAddresses[address];
-          hasNewUpdates = true;
+      if (!tx) continue;
+      const validTime = (time: number) =>
+        Number.isSafeInteger(time) && time > 0 && time <= 0xffffffff;
+      if (
+        (tx.time != null && !validTime(tx.time)) ||
+        (tx.blocktime != null && !validTime(tx.blocktime))
+      )
+        continue;
+      const hits = [...matches.get(txid)];
+      const transaction = WalletOperations.transformElectrumTxToTx(
+        tx,
+        txs,
+        externalAddresses,
+        internalAddresses,
+        { [txid]: hits[hits.length - 1] }
+      );
+      if (!transaction) continue;
+      // A matching fee cannot establish which output was credited to this wallet.
+      if (
+        unspent.get(txid)?.some(({ vout, value, address }) => {
+          const output = tx.vout[vout];
+          return (
+            !Number.isSafeInteger(vout) ||
+            !output ||
+            output.scriptPubKey.addresses?.[0] !== address ||
+            Math.round(output.value * 1e8) !== value
+          );
+        })
+      )
+        continue;
+      const participants = new Set([
+        ...transaction.senderAddresses,
+        ...transaction.recipientAddresses,
+      ]);
+      if (!hits.every((address) => participants.has(address))) continue;
+      if (existingTx) {
+        // Legacy rows without a fee can omit senders whose parents were unavailable.
+        const old = existingTx.senderAddresses || [];
+        let cursor = 0;
+        for (const sender of transaction.senderAddresses) {
+          if (sender === old[cursor]) cursor++;
         }
-      } else if (internalAddresses[address] !== undefined) {
-        if (internalAddresses[address] > lastUsedChangeAddressIndex) {
-          lastUsedChangeAddressIndex = internalAddresses[address];
-          hasNewUpdates = true;
-        }
+        if (
+          cursor !== old.length ||
+          (!repair && existingTx.fee != null && existingTx.amount !== transaction.amount) ||
+          (existingTx.fee != null &&
+            (existingTx.fee !== transaction.fee ||
+              (old.length && old.length !== transaction.senderAddresses.length))) ||
+          (existingTx.recipientAddresses?.length &&
+            JSON.stringify(existingTx.recipientAddresses) !==
+              JSON.stringify(transaction.recipientAddresses)) ||
+          existingTx.walletOutputs?.some(
+            (prior) =>
+              !transaction.walletOutputs.some(
+                (out) => out.address === prior.address && out.valueSats === prior.valueSats
+              )
+          )
+        )
+          continue;
       }
 
-      if (existingTx) {
-        // transaction already exists in the database, should update till transaction has 3+ confs
-        if (!tx.confirmations) continue; // unconfirmed transaction
-        if (existingTx.confirmations > 6) continue; // 6+ confs
-        if (existingTx.confirmations !== tx.confirmations) {
-          // update transaction confirmations
-          existingTx.confirmations = tx.confirmations;
-          existingTx.blockTime = tx.blocktime;
-          existingTx.date = tx.time ? new Date(tx.time * 1000).toUTCString() : existingTx.date;
-          hasNewUpdates = true;
-        }
-      } else {
-        // new transaction construction
-        const transaction = WalletOperations.transformElectrumTxToTx(
-          tx,
-          inputTxs,
-          externalAddresses,
-          internalAddresses,
-          txidToAddress
-        );
-        // A malformed server record must not replace a previously valid wallet
-        // amount with a fabricated zero (or an unsafe Realm integer).
-        if (!transaction || !Number.isSafeInteger(transaction.amount)) continue;
-        hasNewUpdates = true;
+      if (!existingTx) {
+        remember(transaction);
         newTransactions.push(transaction);
+        hasNewUpdates = true;
+        continue;
+      }
+      const { amount, transactionType, fee, senderAddresses, recipientAddresses, walletOutputs } =
+        transaction;
+      const updated = {
+        ...existingTx,
+        amount,
+        transactionType,
+        fee,
+        senderAddresses,
+        recipientAddresses,
+        walletOutputs,
+      };
+      if (
+        existingTx.confirmations <= 6 &&
+        Number.isSafeInteger(tx.confirmations) &&
+        tx.confirmations > 0 &&
+        tx.confirmations !== existingTx.confirmations
+      ) {
+        updated.confirmations = tx.confirmations;
+        if (tx.blocktime) updated.blockTime = tx.blocktime;
+        if (tx.time) updated.date = new Date(tx.time * 1000).toUTCString();
+      }
+      remember(updated);
+      if (JSON.stringify(updated) !== JSON.stringify(existingTx)) {
+        cached.set(txid, updated);
+        hasNewUpdates = true;
       }
     }
 
-    newTransactions.sort((tx1, tx2) => (tx1.confirmations > tx2.confirmations ? 1 : -1));
+    newTransactions.sort((tx1, tx2) => tx1.confirmations - tx2.confirmations);
     return {
-      transactions: newTransactions.concat(transactions),
+      transactions: newTransactions.concat([...cached.values()]),
       hasNewUpdates,
       lastUsedAddressIndex,
       lastUsedChangeAddressIndex,
@@ -570,11 +773,32 @@ export default class WalletOperations {
 
       let walletHasNewUpdates = false;
 
+      // Ownership survives page boundaries and includes addresses before the soft scan.
+      const ownership = (chain: {}) => {
+        const result: Record<string, number> = Object.create(null);
+        for (const index of Object.keys(chain)) {
+          const address = chain[index];
+          if (
+            String(Number(index)) === index &&
+            Number.isSafeInteger(Number(index)) &&
+            Number(index) >= 0 &&
+            typeof address === 'string' &&
+            address.trim()
+          )
+            result[address] = Number(index);
+        }
+        return result;
+      };
+      const externalAddresses = ownership(addressCache.external);
+      const internalAddresses = ownership(addressCache.internal);
+      const scan = historyScan();
+      let pages = 0;
       while (needsRecheck) {
+        // A broken peer can report use at the end of every successive gap.
+        if (++pages > 100) throw new Error('Address discovery incomplete');
         let addresses = [];
 
         // collect external(receive) chain addresses
-        const externalAddresses: { [address: string]: number } = {}; // all external addresses(till closingExtIndex)
         for (
           let itr = currentRecheckExternal;
           itr < wallet.specs.totalExternalAddresses - 1 + gapLimit;
@@ -614,7 +838,6 @@ export default class WalletOperations {
         }
 
         // collect internal(change) chain addresses
-        const internalAddresses: { [address: string]: number } = {}; // all internal addresses(till closingIntIndex)
         for (
           let itr = currentRecheckInternal;
           itr < wallet.specs.nextFreeChangeAddressIndex + gapLimit;
@@ -772,7 +995,10 @@ export default class WalletOperations {
               [...confirmedUTXOs, ...unconfirmedUTXOs]
                 .filter((utxo) => utxo.address == address)
                 .some(
-                  (utxo) => !wallet.specs.transactions.map((tx) => tx.txid).includes(utxo.txId)
+                  (utxo) =>
+                    !wallet.specs.transactions.some(
+                      (tx) => tx.txid.toLowerCase() === utxo.txId.toLowerCase()
+                    )
                 ) ||
               wallet.specs.transactions
                 .filter((tx) => tx.address === address)
@@ -792,7 +1018,10 @@ export default class WalletOperations {
           externalAddresses,
           internalAddresses,
           network,
-          assertCurrentScope
+          assertCurrentScope,
+          hardRefresh,
+          utxosByAddress,
+          scan
         );
 
         walletHasNewUpdates =
@@ -839,37 +1068,17 @@ export default class WalletOperations {
     inputs: InputUTXOs[],
     changeUTXO: UTXO | null
   ) => {
-    const consumedUTXOs: { [txid: string]: InputUTXOs } = {};
-    inputs.forEach((input) => {
-      consumedUTXOs[input.txId] = input;
-    });
-
-    // update primary utxo set and balance
-    const updatedConfirmedUTXOSet = [];
-    wallet.specs.confirmedUTXOs.forEach((confirmedUTXO) => {
-      if (consumedUTXOs[confirmedUTXO.txId]) {
-        if (consumedUTXOs[confirmedUTXO.txId].vout === confirmedUTXO.vout) {
-          wallet.specs.balances.confirmed -= consumedUTXOs[confirmedUTXO.txId].value;
-          return;
-        }
-      }
-
-      updatedConfirmedUTXOSet.push(confirmedUTXO);
-    });
-    wallet.specs.confirmedUTXOs = updatedConfirmedUTXOSet;
-
-    // uncofirmed balance spend on testnet is activated
-    const updatedUnconfirmedUTXOSet = [];
-    wallet.specs.unconfirmedUTXOs.forEach((unconfirmedUTXO) => {
-      if (consumedUTXOs[unconfirmedUTXO.txId]) {
-        if (consumedUTXOs[unconfirmedUTXO.txId].vout === unconfirmedUTXO.vout) {
-          wallet.specs.balances.unconfirmed -= consumedUTXOs[unconfirmedUTXO.txId].value;
-          return;
-        }
-      }
-
-      updatedUnconfirmedUTXOSet.push(unconfirmedUTXO);
-    });
+    const outpoint = ({ txId, vout }: UTXO) => `${txId}:${vout}`;
+    const spent = new Set(inputs.map(outpoint));
+    const remaining = (bucket: 'confirmed' | 'unconfirmed') => (utxo: UTXO) => {
+      if (!spent.has(outpoint(utxo))) return true;
+      wallet.specs.balances[bucket] -= utxo.value;
+      return false;
+    };
+    wallet.specs.confirmedUTXOs = wallet.specs.confirmedUTXOs.filter(remaining('confirmed'));
+    const updatedUnconfirmedUTXOSet = wallet.specs.unconfirmedUTXOs.filter(
+      remaining('unconfirmed')
+    );
 
     if (changeUTXO) {
       updatedUnconfirmedUTXOSet.push(changeUTXO);
@@ -2042,15 +2251,23 @@ export default class WalletOperations {
     inputs: InputUTXOs[],
     beforeBroadcast?: () => void
   ) => {
-    const txid = await ElectrumClient.broadcast(txHex, beforeBroadcast);
+    let txid = await ElectrumClient.broadcast(txHex, beforeBroadcast);
 
     if (!txid) throw new Error('Failed to broadcast transaction, txid missing');
+    const isVault = wallet?.entityKind === EntityKind.VAULT;
+    if (isVault && typeof txid !== 'string') throw new Error('Invalid broadcast receipt');
     if (txid.includes('sendrawtransaction RPC error')) {
       let err;
       try {
         err = txid.split(':')[3].split('"')[1];
       } catch (err) {}
       throw new Error(err || txid);
+    }
+
+    if (isVault) {
+      const expectedTxid = bitcoinJS.Transaction.fromHex(txHex).getId();
+      if (txid.toLowerCase() !== expectedTxid) throw new Error('Invalid broadcast receipt');
+      txid = expectedTxid;
     }
 
     if (wallet) {

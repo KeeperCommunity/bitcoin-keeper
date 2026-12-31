@@ -179,7 +179,9 @@ function SignTransactionScreen() {
   const cachedTxid = useAppSelector((state) => state.sendAndReceive.sendPhaseTwo.cachedTxid);
   const refresh = useSendRefresh(sender, sendConfirmationRouteParams?.selectedUTXOs,
     tnxDetails.transactionPriority, sendConfirmationRouteParams?.isDonation, 'broadcast', { addresses, amounts });
-  const broadcast = useBroadcast(refresh, vaultId, cachedTxid, () => showToast(errorText.sendSyncRetry));
+  const broadcast = useBroadcast(refresh, vaultId, cachedTxid, () =>
+    showToast(errorText.vaultBroadcastStopped, undefined, undefined, 5000)
+  );
   const { busy: broadcasting, txid: sendSuccessful, focused, unknown } = broadcast;
   const presented = useRef<string>(null);
   const originalTx = useRef(cachedTxid).current;
@@ -222,7 +224,7 @@ function SignTransactionScreen() {
   useEffect(() => {
     if (!focused || !broadcast.sameDraft()) return;
     if (unknown) {
-      showToast(walletTransactions.pullDownSubtitle);
+      showToast(errorText.vaultBroadcastUnknown, undefined, undefined, 10000);
     } else if (sendSuccessful && presented.current !== sendSuccessful) {
       presented.current = sendSuccessful;
       setVisibleModal(true);

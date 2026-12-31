@@ -70,7 +70,7 @@ export const updateSignerPolicy = (
 
 export const refreshWallets = (
   wallets: (Wallet | Vault)[],
-  options: { hardRefresh?: boolean; dustScan?: boolean; sendAttempt?: string },
+  options: { hardRefresh?: boolean; dustScan?: boolean; sendAttempt?: string; vaultBroadcast?: boolean },
   requestId?: string
 ) => ({
   type: REFRESH_WALLETS,

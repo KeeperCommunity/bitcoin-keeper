@@ -593,11 +593,20 @@ export default class ElectrumClient {
 
       for (let index = 0; index < results.length; index += 1) {
         const history = results[index];
-        if (history.error) console.log('syncHistoryByAddresses:', history.error);
-
-        const address = scripthash2addr[history.param];
-        historyByAddress[address] = history.result || [];
-        if (historyByAddress[address].length) {
+        // Only a successful empty result is evidence of absence.
+        const address = scripthash2addr[history?.param];
+        if (
+          address &&
+          !history.error &&
+          Array.isArray(history.result) &&
+          history.result.every(
+            (entry) => typeof entry?.tx_hash === 'string' && /^[a-f0-9]{64}$/i.test(entry.tx_hash)
+          )
+        ) {
+          historyByAddress[address] = history.result.map((entry) => ({
+            ...entry,
+            tx_hash: entry.tx_hash.toLowerCase(),
+          }));
           for (const { tx_hash } of historyByAddress[address]) {
             txids.push(tx_hash);
             txidToAddress[tx_hash] = address;

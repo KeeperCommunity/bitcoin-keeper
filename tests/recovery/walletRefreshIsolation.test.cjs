@@ -323,3 +323,25 @@ test('a dedicated send request cannot succeed for a filtered, empty or different
   assert.equal(f.collections.Vault[0].specs.balances.unconfirmed, 1000);
   assert.deepEqual(results(), [false, false, false, false, true]);
 });
+
+test('only vault broadcast preflight owns its failure notice, preserving diagnostics', async () => {
+  for (const reason of ['offline', 'tor-offline', 'synthetic sync error']) {
+    for (const mode of ['normal', 'send', 'broadcast']) {
+      const f = refreshFixture('Vault');
+      const requestId = 'fixture';
+      const options = { hardRefresh: true };
+      if (mode !== 'normal') options.sendAttempt = requestId;
+      if (mode === 'broadcast') options.vaultBroadcast = true;
+      const diagnostics = [];
+      f.scope.captureError = (err) => diagnostics.push(err.message);
+      f.scope.setElectrumNotConnectedErr = (payload) => ({ type: 'notice', payload });
+      f.scope.WalletOperations.syncWalletsViaElectrumClient = () => { throw new Error(reason); };
+      assert.equal(await f.run('refreshWalletsWorker', {
+        payload: { wallets: f.collections.Vault, options, requestId },
+      }), false);
+      assert.equal(f.actions.filter(a => a.type === 'notice').length, mode === 'broadcast' ? 0 : 1);
+      assert.deepEqual(diagnostics, reason.endsWith('offline') ? [] : [reason]);
+      assert.equal(f.actions.find(a => a.type === 'finishRefreshRequest').payload.succeeded, false);
+    }
+  }
+});
