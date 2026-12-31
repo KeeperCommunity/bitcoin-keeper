@@ -1,0 +1,66 @@
+diff --git a/node_modules/react-native-quick-crypto/cpp/scrypt/HybridScrypt.cpp b/node_modules/react-native-quick-crypto/cpp/scrypt/HybridScrypt.cpp
+--- a/node_modules/react-native-quick-crypto/cpp/scrypt/HybridScrypt.cpp
++++ b/node_modules/react-native-quick-crypto/cpp/scrypt/HybridScrypt.cpp
+@@ -1,3 +1,4 @@
+ #include <NitroModules/ArrayBuffer.hpp>
++#include <cstring>
+ #include <memory>
+ #include <openssl/err.h>
+@@ -12,13 +13,29 @@
+ namespace margelo::nitro::crypto {
+-
++
++// Install the wiping deleter before copying or deriving any secret bytes.
++static std::shared_ptr<NativeArrayBuffer> makeScryptBuffer(size_t size) {
++  auto storage = std::make_unique<uint8_t[]>(size);
++  auto* data = storage.get();
++  auto buffer = std::make_shared<NativeArrayBuffer>(data, size, [data, size]() noexcept {
++    secureZero(data, size);
++    delete[] data;
++  });
++  // Keep unique ownership until construction of the buffer and its callback succeeds.
++  storage.release();
++  return buffer;
++}
++
+ std::shared_ptr<Promise<std::shared_ptr<ArrayBuffer>>> HybridScrypt::deriveKey(const std::shared_ptr<ArrayBuffer>& password,
+                                                                                const std::shared_ptr<ArrayBuffer>& salt, double N, double r,
+                                                                                double p, double maxmem, double keylen) {
+-  // get owned NativeArrayBuffers before passing to sync function
+-  auto nativePassword = ToNativeArrayBuffer(password);
++  auto self = shared_cast<HybridScrypt>();
++  auto nativePassword = makeScryptBuffer(password->size());
++  if (nativePassword->size() != 0) {
++    std::memcpy(nativePassword->data(), password->data(), nativePassword->size());
++  }
+   auto nativeSalt = ToNativeArrayBuffer(salt);
+-
+-  return Promise<std::shared_ptr<ArrayBuffer>>::async([this, nativePassword, nativeSalt, N, r, p, maxmem, keylen]() {
+-    return this->deriveKeySync(nativePassword, nativeSalt, N, r, p, maxmem, keylen);
++
++  return Promise<std::shared_ptr<ArrayBuffer>>::async([self, nativePassword, nativeSalt, N, r, p, maxmem, keylen]() {
++    return self->deriveKeySync(nativePassword, nativeSalt, N, r, p, maxmem, keylen);
+   });
+ }
+@@ -48,17 +65,9 @@
+   size_t salt_len = salt ? salt->size() : 0;
+-
+-  // Allocate output buffer
+-  auto out_buf = std::make_unique<uint8_t[]>(outLen);
+-
+-  // Use EVP_PBE_scrypt - the same API Node.js uses
+-  int result = EVP_PBE_scrypt(pass_data, pass_len, salt_data, salt_len, n_val, r_val, p_val, maxmem_val, out_buf.get(), outLen);
+-
++
++  auto output = makeScryptBuffer(outLen);
++  int result = EVP_PBE_scrypt(pass_data, pass_len, salt_data, salt_len, n_val, r_val, p_val, maxmem_val, output->data(), outLen);
+   if (result != 1) {
+-    // Zero any partially-derived secret bits before unique_ptr frees the buffer.
+-    secureZero(out_buf.get(), outLen);
+     throw std::runtime_error("SCRYPT derivation failed: " + getOpenSSLError());
+   }
+-
+-  uint8_t* raw_ptr = out_buf.get();
+-  return std::make_shared<NativeArrayBuffer>(out_buf.release(), outLen, [raw_ptr]() { delete[] raw_ptr; });
++  return output;
+ }

@@ -9,6 +9,7 @@ import {
 import TickIcon from 'src/assets/images/icon_tick.svg';
 import {
   resetElectrumNotConnectedErr,
+  shouldNotifyHome,
   setHasDeepLink,
   setIsInitialLogin,
 } from 'src/store/reducers/login';
@@ -65,6 +66,7 @@ function InititalAppController({ navigation, electrumErrorVisible, setElectrumEr
   const electrumClientConnectionStatus = useAppSelector(
     (state) => state.login.electrumClientConnectionStatus
   );
+  const notifyConnectionFailure = shouldNotifyHome(electrumClientConnectionStatus);
   const { showToast } = useToastMessage();
   const dispatch = useDispatch();
   const { isInitialLogin, hasDeepLink } = useAppSelector((state) => state.login);
@@ -357,12 +359,12 @@ function InititalAppController({ navigation, electrumErrorVisible, setElectrumEr
     InteractionManager.runAfterInteractions(() => {
       if (electrumClientConnectionStatus.success) {
         if (electrumErrorVisible) setElectrumErrorVisible(false);
-      } else if (electrumClientConnectionStatus.failed && !electrumErrorVisible) {
+      } else if (notifyConnectionFailure && !electrumErrorVisible) {
         showToast(`${electrumClientConnectionStatus.error}`, <ToastErrorIcon />);
         setElectrumErrorVisible(true);
       }
     });
-  }, [electrumClientConnectionStatus.success, electrumClientConnectionStatus.failed]);
+  }, [electrumClientConnectionStatus.success, notifyConnectionFailure]);
 
   useEffect(() => {
     InteractionManager.runAfterInteractions(() => {

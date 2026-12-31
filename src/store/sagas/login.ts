@@ -30,6 +30,7 @@ import {
   setPendingSetupResume,
   setKey,
   setupLoading,
+  finishStoringCreds,
   setRecepitVerificationError,
   setRecepitVerificationFailed,
   credsAuthenticatedError,
@@ -86,7 +87,14 @@ export const stringToArrayBuffer = (byteString: string): Uint8Array => {
 let signupInFlight = false;
 
 function* credentialsStorageWorker({ payload }) {
-  if (signupInFlight) return;
+  if (signupInFlight) {
+    payload.callback?.('PIN setup already in progress');
+    return;
+  }
+  let stored = false;
+  let active = true;
+  let recover = false;
+  let failure = 'Could not complete PIN setup';
   signupInFlight = true;
   const originSession = currentBackupAccountSession();
   const isCurrent = () => originSession === currentBackupAccountSession();
@@ -104,6 +112,7 @@ function* credentialsStorageWorker({ payload }) {
     });
     let intent = tempDetails ?? newIntent(yield call(SecureStore.generateSetupId));
     if (!isCurrent()) return;
+    recover = !intent.unwritten;
     if (!isStagedSetup(intent) || intent.recoveryMode)
       throw new Error('A different setup is pending');
     if (!tempDetails) {
@@ -127,16 +136,21 @@ function* credentialsStorageWorker({ payload }) {
     yield call([persistor, persistor.flush]);
     const setupIsCurrent = () => {
       const account = store.getState().account;
-      return isCurrent() && account.allAccounts === allAccounts &&
+      return active && isCurrent() && account.allAccounts === allAccounts &&
         sameSetupIntent(account.tempDetails, intent) &&
         account.tempDetails?.unwritten === intent.unwritten && readPersistedSetupIntent(intent);
     };
     if (!setupIsCurrent()) throw new Error('Could not persist setup');
+    if (RealmDatabase.exists(realmId)) {
+      recover = true;
+      return;
+    }
     const AES_KEY = yield call(SecureStore.generateRealmKey);
     if (!setupIsCurrent()) return;
     // An interrupted or unacknowledged native write must leave a non-replaceable intent.
     const reserveWrite = async () => {
       if (!setupIsCurrent()) return false;
+      recover = true;
       intent = { ...intent, unwritten: undefined };
       store.dispatch(setTempDetails(intent));
       await persistor.flush();
@@ -147,10 +161,12 @@ function* credentialsStorageWorker({ payload }) {
     );
     if (!isCurrent()) return;
     if (pinStored !== true) {
-      payload.callback?.(typeof pinStored === 'string' ? pinStored : 'Could not store PIN');
+      recover = typeof pinStored !== 'string' && !(yield call(SecureStore.canRetrySetup, intent));
+      failure = typeof pinStored === 'string' && pinStored ? pinStored : 'Could not store PIN';
       return;
     }
 
+    recover = true;
     const uint8array = yield call(stringToArrayBuffer, AES_KEY);
     const opened = yield call(dbManager.initializeRealm, uint8array, realmId, {
       isCurrent: setupIsCurrent, allowEmpty: true, disallowedAppIds: allAccounts.map(account => account.appId),
@@ -161,6 +177,7 @@ function* credentialsStorageWorker({ payload }) {
     if (opened.isActive && !opened.isActive()) return;
     yield put(setKey(AES_KEY));
     yield put(setCredStored());
+    stored = true;
     yield put(setAppVersion(DeviceInfo.getVersion()));
 
     yield call(dbManager.createObject, RealmSchema.VersionHistory, {
@@ -186,9 +203,16 @@ function* credentialsStorageWorker({ payload }) {
 
     if (isCurrent()) yield put(connectToNode());
   } catch {
-    if (isCurrent()) payload.callback?.('Could not complete PIN setup');
+    // A later startup failure must not turn a committed credential into a retry.
+    if (stored && isCurrent())
+      payload.callback?.('Passcode saved, but some startup tasks could not finish.');
   } finally {
+    active = false;
     signupInFlight = false;
+    if (!stored) {
+      yield put(finishStoringCreds());
+      if (isCurrent()) payload.callback?.(failure, recover);
+    }
   }
 }
 

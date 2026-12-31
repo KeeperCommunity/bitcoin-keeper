@@ -2,16 +2,26 @@
 import Text from 'src/components/KeeperText';
 
 import { Box, useColorMode, Pressable, HStack } from '@gluestack-ui/themed-native-base';
-import { ScrollView, StyleSheet, Vibration, TouchableOpacity, TextInput } from 'react-native';
-import React, { useContext, useEffect, useRef, useState } from 'react';
+import {
+  ScrollView,
+  StyleSheet,
+  Vibration,
+  TouchableOpacity,
+  TextInput,
+  useWindowDimensions,
+} from 'react-native';
+import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import Buttons from 'src/components/Buttons';
 
 import ScreenWrapper from 'src/components/ScreenWrapper';
 import { Wallet } from 'src/services/wallets/interfaces/wallet';
 import WalletUtilities from 'src/services/wallets/operations/utils';
-import { hp, windowWidth, wp } from 'src/constants/responsive';
+import { hp, wp } from 'src/constants/responsive';
 import KeeperModal from 'src/components/KeeperModal';
-import WalletOperations from 'src/services/wallets/operations';
+import { checkedAddress } from 'src/screens/Recieve/checkedAddress';
+import { useObject, useRealm } from '@realm/react';
+import { RealmSchema } from 'src/storage/realm/enum';
+import { getJSONFromRealmObject } from 'src/storage/realm/utils';
 import Fonts from 'src/constants/Fonts';
 import Colors from 'src/theme/Colors';
 import { LocalizationContext } from 'src/context/Localization/LocContext';
@@ -19,7 +29,7 @@ import DeleteDarkIcon from 'src/assets/images/delete.svg';
 import DeleteIcon from 'src/assets/images/deleteLight.svg';
 import ReceiveAddress from './ReceiveAddress';
 import useSigners from 'src/hooks/useSigners';
-import { SignerType, NetworkType } from 'src/services/wallets/enums';
+import { EntityKind, SignerType, NetworkType } from 'src/services/wallets/enums';
 import { CommonActions, useNavigation } from '@react-navigation/native';
 import ReceiveQR from './ReceiveQR';
 import AddressUsageBadge from './AddressUsageBadge';
@@ -69,14 +79,62 @@ const SignerTypesNeedingRegistration = [
   SignerType.KRUX,
 ];
 
+function matchesRecord(wallet: Wallet | Vault, requested: Wallet | Vault, network: NetworkType) {
+  return (
+    !!requested?.id &&
+    [EntityKind.WALLET, EntityKind.VAULT].includes(requested.entityKind) &&
+    !!network &&
+    requested.networkType === network &&
+    wallet?.id === requested.id &&
+    wallet.entityKind === requested.entityKind &&
+    wallet.networkType === network &&
+    !(wallet.entityKind === EntityKind.VAULT && (wallet as Vault).archived) &&
+    !!wallet.specs?.transactions &&
+    Number.isSafeInteger(wallet.specs.nextFreeAddressIndex) &&
+    wallet.specs.nextFreeAddressIndex >= 0 &&
+    Number.isSafeInteger(wallet.specs.totalExternalAddresses) &&
+    wallet.specs.totalExternalAddresses >= 1
+  );
+}
+
 function ReceiveScreen({ route }: { route }) {
+  const target: (Wallet | Vault) & { isValid?: () => boolean } = route?.params?.wallet;
+  const requested = target?.isValid?.() === false ? null : target;
+  const { translations } = useContext(LocalizationContext);
+  const network = useAppSelector((state) => state.settings.bitcoinNetworkType);
+  const appId = useAppSelector((state) => state.storage.appId);
+  const originAppId = useRef(appId).current;
+  const [, setRetry] = useState(0);
+  // Subscribe by primary key, including hidden wallets and the new vault during migration.
+  const schema = requested?.entityKind === EntityKind.VAULT ? RealmSchema.Vault : RealmSchema.Wallet;
+  const row = useObject<{ id: string }>(schema, requested?.id || '');
+  const wallet = row?.isValid() ? (getJSONFromRealmObject(row) as unknown as Wallet | Vault) : null;
+  if (appId !== originAppId || !wallet || !matchesRecord(wallet, requested, network)) {
+    return (
+      <ScreenWrapper>
+        <WalletHeader title={translations.wallet.walletUnavailable} />
+      </ScreenWrapper>
+    );
+  }
+  return (
+    <ReceiveContent
+      key={`${wallet.entityKind}:${wallet.id}:${network}`}
+      wallet={wallet}
+      onRetry={() => setRetry((attempt) => attempt + 1)}
+    />
+  );
+}
+
+// A pinned workflow must be explicitly retried if its address changes.
+type PageSelection = { page: number; address?: string | null; requestedPage?: number };
+
+function ReceiveContent({ wallet, onRetry }: { wallet: Wallet | Vault; onRetry: () => void }) {
   const { colorMode } = useColorMode();
+  const { width } = useWindowDimensions();
   const [modalVisible, setModalVisible] = useState(false);
   const [labelsModalVisible, setLabelsModalVisible] = useState(false);
   const [amount, setAmount] = useState('');
   const [equivalentAmount, setEquivalentAmount] = useState<string | number>('0');
-
-  const wallet: Wallet | Vault = route?.params?.wallet;
 
   const { translations } = useContext(LocalizationContext);
   const { common, home, wallet: walletTranslation, vault: vaultTranslations } = translations;
@@ -86,36 +144,55 @@ function ReceiveScreen({ route }: { route }) {
   const [addVerifiableSigners, setAddVerifiableSigners] = useState([]);
   const [signersNeedRegistration, setSignersNeedRegistration] = useState([]);
 
-  const [currentAddressIdx, setCurrentAddressIdx] = useState(wallet.specs.nextFreeAddressIndex + 1);
+  const realm = useRealm();
+  const [selection, setSelection] = useState<PageSelection | null>(null);
+  const active = useRef<PageSelection | null | undefined>(null);
+  const select = (next: PageSelection) => {
+    active.current = next;
+    setSelection(next);
+    setLabelsModalVisible(false);
+  };
+  const setSelectedPage = (page: number) => select({ page });
+  const totalAddressesCount = wallet.specs.totalExternalAddresses;
+  const pending = (selection?.requestedPage ?? 0) > totalAddressesCount;
+  const currentAddressIdx =
+    (!pending && selection?.requestedPage) || selection?.page || wallet.specs.nextFreeAddressIndex + 1;
   const [currentAddressIdxTempText, setCurrentAddressIdxTempText] = useState('');
-  const [totalAddressesCount, setTotalAddressesCount] = useState(
-    wallet.specs.totalExternalAddresses
-  );
 
   const index = currentAddressIdx - 1;
-  const [derived, setDerived] = useState<{
-    wallet: Wallet | Vault;
-    index: number;
-    address: string;
-  } | null>(null);
-  const receivingAddress =
-    wallet.specs.addresses?.external?.[index] ||
-    (derived?.wallet === wallet && derived.index === index ? derived.address : null);
+  const { bitcoinNetworkType } = useAppSelector((state) => state.settings);
+  const pageAddress = useMemo(
+    () => (index < totalAddressesCount ? checkedAddress(wallet, bitcoinNetworkType, index) : null),
+    [wallet, bitcoinNetworkType, index, totalAddressesCount]
+  );
 
-  // Retry a pending lookup on the next render. An address for a different page is never displayed.
+  const receivingAddress =
+    pending || (selection?.address !== undefined && selection.address !== pageAddress)
+      ? null
+      : pageAddress;
+
   useEffect(() => {
-    if (receivingAddress || index < 0) return;
-    const address = WalletOperations.getExternalInternalAddressAtIdx(wallet, index);
-    if (address) setDerived({ wallet, index, address });
-  });
+    active.current = selection;
+    return () => {
+      active.current = undefined;
+    };
+  }, [selection]);
+
+  useEffect(() => {
+    if (!receivingAddress) {
+      setLabelsModalVisible(false);
+      setModalVisible(false);
+      if (selection?.address) select({ page: selection.page, address: null });
+    }
+    if (selection?.requestedPage && !pending) setSelectedPage(selection.requestedPage);
+  }, [receivingAddress, selection, pending]);
 
   const addressUsed =
     !!receivingAddress &&
     wallet.specs.transactions.some((tx) => tx.recipientAddresses?.includes(receivingAddress));
 
   const dispatch = useAppDispatch();
-  const selectedAppId = useAppSelector((state) => state.storage.appId);
-  const originAppId = useRef(selectedAppId).current;
+  const originAppId = useAppSelector((state) => state.storage.appId);
 
   const { showToast } = useToastMessage();
 
@@ -124,18 +201,54 @@ function ReceiveScreen({ route }: { route }) {
 
   const { satsEnabled }: { satsEnabled: boolean } = useAppSelector((state) => state.settings);
   const currentCurrency = useAppSelector((state) => state.settings.currencyKind);
-  const { bitcoinNetworkType } = useAppSelector((state) => state.settings);
   const exchangeRates = useExchangeRates();
   const currencyCode = useCurrencyCode();
 
   const [localCurrencyKind, setLocalCurrencyKind] = useState(currentCurrency);
 
+  // A write may precede Realm's next render, including while the signer picker is open.
+  const readCurrent = () => {
+    if (realm.isClosed) return null;
+    const schema = wallet.entityKind === EntityKind.VAULT ? RealmSchema.Vault : RealmSchema.Wallet;
+    const row = realm.objectForPrimaryKey(schema, wallet.id);
+    if (!row?.isValid()) return null;
+    const current = getJSONFromRealmObject(row) as unknown as Wallet | Vault;
+    return matchesRecord(current, wallet, bitcoinNetworkType) ? current : null;
+  };
+
+  const addressIsCurrent = (followNext = false) => {
+    const current = readCurrent();
+    return (
+      receivingAddress &&
+      current &&
+      (!followNext || current.specs.nextFreeAddressIndex === index) &&
+      index < current.specs.totalExternalAddresses &&
+      checkedAddress(current, bitcoinNetworkType, index) === receivingAddress
+    );
+  };
+
+  const pinAddress = () => {
+    if (!receivingAddress || active.current !== selection || !addressIsCurrent(!selection)) {
+      return null;
+    }
+    const pinned = { page: currentAddressIdx, address: receivingAddress };
+    select(pinned);
+    return pinned;
+  };
+
   const generateNewReceiveAddress = () => {
-    dispatch(generateNewAddress(wallet, originAppId));
-    Vibration.vibrate(50);
-    const newTotalAddressesCount = totalAddressesCount + 1;
-    setTotalAddressesCount(newTotalAddressesCount);
-    setCurrentAddressIdx(newTotalAddressesCount);
+    if (active.current !== selection) return;
+    const current = readCurrent();
+    if (!current || current.specs.totalExternalAddresses !== totalAddressesCount) return onRetry();
+    // The worker writes before its first yield. Only the committed count confirms success.
+    select({ page: currentAddressIdx, requestedPage: totalAddressesCount + 1 });
+    try {
+      dispatch(generateNewAddress(current, originAppId));
+      Vibration.vibrate(50);
+    } catch {
+      // An uncommitted request stays on the previous page with Retry available.
+    }
+    onRetry();
   };
 
   useEffect(() => {
@@ -259,6 +372,8 @@ function ReceiveScreen({ route }: { route }) {
   }
 
   const onVerifyAddress = () => {
+    const pinned = pinAddress();
+    if (!pinned) return;
     const signersMFP = addVerifiableSigners.map((signer) => signer.masterFingerprint);
     navigation.dispatch(
       CommonActions.navigate('SignerSelectionListScreen', {
@@ -268,6 +383,7 @@ function ReceiveScreen({ route }: { route }) {
         description: vaultTranslations.SelectSigner,
         mode: InteracationMode.ADDRESS_VERIFICATION,
         callback: (signer, signerName) => {
+          if (active.current !== pinned || !addressIsCurrent()) return;
           if (signer.type === SignerType.PORTAL) {
             navigation.dispatch(
               CommonActions.navigate('SetupPortal', {
@@ -355,6 +471,7 @@ function ReceiveScreen({ route }: { route }) {
           titleColor={`${colorMode}.primaryText`}
           rightComponent={
             <TouchableOpacity
+              disabled={pending}
               onPress={generateNewReceiveAddress}
               style={styles.getNewAddressContainer}
               testID="btn_get_new_address"
@@ -384,22 +501,44 @@ function ReceiveScreen({ route }: { route }) {
           backgroundColor={`${colorMode}.seashellWhite`}
           borderColor={`${colorMode}.dullGreyBorder`}
         >
-          <AddressUsageBadge used={addressUsed} />
-          <TouchableOpacity onPress={() => setLabelsModalVisible(true)} testID="btn_add_labels">
-            {labels.length > 0 ? (
-              <Box style={styles.labelsRow}>
-                <UTXOLabel labels={labels} center addMoreBtn />
-              </Box>
-            ) : (
-              <Text color={`${colorMode}.textGreen`} style={styles.addLablesText} semiBold>
-                {vaultTranslations.addLabeltoAddress}
+          {!receivingAddress ? (
+            <TouchableOpacity
+              testID="retry_receive_address"
+              onPress={() => {
+                if (pending) return generateNewReceiveAddress();
+                if (selection?.address !== undefined) setSelectedPage(currentAddressIdx);
+                onRetry();
+              }}
+            >
+              <Text color={`${colorMode}.textGreen`} style={styles.addLablesText}>
+                {walletTranslation.retryReceiveAddress}
               </Text>
-            )}
-          </TouchableOpacity>
-          <ReceiveQR qrValue={receiveValue} qrSize={wp(windowWidth * 0.45)} />
-          <Box style={styles.addressContainer}>
-            <ReceiveAddress address={receiveValue} />
-          </Box>
+            </TouchableOpacity>
+          ) : (
+            <>
+              <AddressUsageBadge used={addressUsed} />
+              <TouchableOpacity
+                onPress={() => {
+                  if (pinAddress()) setLabelsModalVisible(true);
+                }}
+                testID="btn_add_labels"
+              >
+                {labels.length > 0 ? (
+                  <Box style={styles.labelsRow}>
+                    <UTXOLabel labels={labels} center addMoreBtn />
+                  </Box>
+                ) : (
+                  <Text color={`${colorMode}.textGreen`} style={styles.addLablesText} semiBold>
+                    {vaultTranslations.addLabeltoAddress}
+                  </Text>
+                )}
+              </TouchableOpacity>
+              <ReceiveQR qrValue={receiveValue} qrSize={width * 0.45} />
+              <Box style={styles.addressContainer}>
+                <ReceiveAddress address={receiveValue} />
+              </Box>
+            </>
+          )}
         </Box>
 
         <HStack style={styles.addressPagesBar}>
@@ -408,27 +547,30 @@ function ReceiveScreen({ route }: { route }) {
               const newIdx = Math.max(1, currentAddressIdx - 1);
               if (newIdx !== currentAddressIdx) {
                 Vibration.vibrate(50);
-                setCurrentAddressIdx(newIdx);
+                setSelectedPage(newIdx);
               }
             }}
+            accessibilityRole="button"
+            accessibilityLabel={common.back}
             style={styles.addressPageBtn}
             testID={`btn_address_page_${currentAddressIdx - 1}`}
           >
             {colorMode === 'light' ? (
-              <NavLeft width={wp(22)} height={hp(22)} />
+              <NavLeft width={22} height={22} />
             ) : (
-              <NavLeftWhite width={wp(22)} height={hp(22)} />
+              <NavLeftWhite width={22} height={22} />
             )}
           </TouchableOpacity>
           <Box
             style={[
               styles.addressPageInputContainer,
-              { width: wp(Math.min(120, 40 + 5 * String(currentAddressIdx).length)) },
+              { width: Math.min(width * 0.24, 120, 44 + 10 * String(currentAddressIdx).length) },
             ]}
             backgroundColor={`${colorMode}.textInputBackground`}
             borderColor={`${colorMode}.greyBorder`}
           >
             <TextInput
+              accessibilityLabel={common.Address}
               value={currentAddressIdxTempText || String(currentAddressIdx)}
               onChangeText={(text) => {
                 setCurrentAddressIdxTempText(text);
@@ -442,7 +584,7 @@ function ReceiveScreen({ route }: { route }) {
                     currentAddressIdxTempText.includes(',')
                   )
                 ) {
-                  setCurrentAddressIdx(
+                  setSelectedPage(
                     Math.max(1, Math.min(totalAddressesCount, parseInt(currentAddressIdxTempText)))
                   );
                 } else {
@@ -466,22 +608,26 @@ function ReceiveScreen({ route }: { route }) {
               const newIdx = Math.min(totalAddressesCount, currentAddressIdx + 1);
               if (newIdx !== currentAddressIdx) {
                 Vibration.vibrate(50);
-                setCurrentAddressIdx(newIdx);
+                setSelectedPage(newIdx);
               }
             }}
+            accessibilityRole="button"
+            accessibilityLabel={common.next}
             style={styles.addressPageBtn}
           >
             {colorMode === 'light' ? (
-              <NavRight width={wp(22)} height={hp(22)} />
+              <NavRight width={22} height={22} />
             ) : (
-              <NavRightWhite width={wp(22)} height={hp(22)} />
+              <NavRightWhite width={22} height={22} />
             )}
           </TouchableOpacity>
         </HStack>
       </ScrollView>
       <Box style={styles.BottomContainer} backgroundColor={`${colorMode}.primaryBackground`}>
         <TouchableOpacity
-          onPress={() => setModalVisible(true)}
+          onPress={() => {
+            if (pinAddress()) setModalVisible(true);
+          }}
           testID={`btn_${home.requestSpecificAmount}`}
         >
           <Text color={`${colorMode}.textGreen`} style={styles.addAmountText} semiBold>
@@ -510,7 +656,7 @@ function ReceiveScreen({ route }: { route }) {
         }
       </Box>
       <KeeperModal
-        visible={modalVisible}
+        visible={modalVisible && !!receivingAddress}
         showCloseIcon
         close={() => setModalVisible(false)}
         title={home.RequestSpecificAmount}
@@ -520,7 +666,7 @@ function ReceiveScreen({ route }: { route }) {
         subTitleColor={`${colorMode}.modalSubtitleBlack`}
         Content={AddAmountContent}
       />
-      {labelsModalVisible && (
+      {labelsModalVisible && receivingAddress && (
         <Pressable
           position="absolute"
           top={0}
@@ -650,26 +796,27 @@ const styles = StyleSheet.create({
   },
   addressPageInput: {
     fontSize: 14,
-    lineHeight: 18,
     paddingVertical: 0,
     paddingHorizontal: 0,
     width: '100%',
     height: '100%',
   },
   addressPageInputContainer: {
-    height: hp(35),
+    height: 44,
     borderWidth: 1,
     borderRadius: 10,
     justifyContent: 'center',
   },
   totalAddressesText: {
     fontSize: 14,
-    marginLeft: wp(8),
+    marginLeft: 8,
+    flexShrink: 1,
   },
   addressPageBtn: {
-    marginHorizontal: wp(10),
-    width: wp(22),
-    height: hp(22),
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   getNewAddressContainer: {
     flexDirection: 'row',

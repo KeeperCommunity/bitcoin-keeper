@@ -159,6 +159,7 @@ test('an incomplete PSBT fails locally and remains retryable across remount', as
   mount();
   await attempt();
   expect(abort).toHaveBeenCalledTimes(2);
+  expect(screen.unknown).toBe(false);
   expect(screen.locked()).toBe(false);
   expect(rpc).not.toHaveBeenCalled();
 });
@@ -175,6 +176,7 @@ test('expired approval at the RPC boundary releases the claim without submitting
   check.mockReturnValueOnce(true).mockReturnValueOnce(false);
   await attempt();
   expect(check).toHaveBeenCalledTimes(2);
+  expect(abort).toHaveBeenCalledTimes(1);
   expect(screen.locked()).toBe(false);
   expect(rpc).not.toHaveBeenCalled();
 
@@ -332,7 +334,34 @@ test('a late receipt does not turn a lost reply into a retry or a success', asyn
   });
   expect(dispatch.mock.calls[0][0].payload).toEqual({ successful: false, err: 'response lost' });
   expect(screen.unknown).toBe(true);
+  expect(abort).not.toHaveBeenCalled();
   expect(screen.claim()).toBeNull();
   expect(mockLabels).not.toHaveBeenCalled();
+  expect(rpc).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ['malformed', 'invalid-reply'],
+  ['mismatched', '0'.repeat(64)],
+])('a %s broadcast receipt leaves the vault submission unknown', async (_, reply) => {
+  rpc.mockResolvedValueOnce(reply);
+  await attempt();
+  expect(dispatch.mock.calls[0][0].payload).toEqual({
+    successful: false,
+    err: 'Invalid broadcast receipt',
+  });
+  expect(screen.txid).toBeUndefined();
+  expect(screen.unknown).toBe(true);
+  act(() => tree.unmount());
+  mount();
+  expect(screen.claim()).toBeNull();
+  expect(rpc).toHaveBeenCalledTimes(1);
+});
+
+test('an uppercase matching receipt returns the canonical vault txid', async () => {
+  rpc.mockResolvedValueOnce(tx.getId().toUpperCase());
+  await attempt();
+  expect(screen.txid).toBe(tx.getId());
+  expect(dispatch.mock.calls[0][0].payload).toEqual({ successful: true, txid: tx.getId() });
   expect(rpc).toHaveBeenCalledTimes(1);
 });

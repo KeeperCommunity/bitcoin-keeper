@@ -6,13 +6,16 @@ const { runSaga } = require('redux-saga');
 const effects = require('redux-saga/effects');
 const { functions, loadModule } = require('./sagaHarness.cjs');
 
-function fixture({ persists = true, available = true, named = false, startsForgotRecovery = false, outcomes = [], realmExists = false, nativePresent = false } = {}) {
+function fixture({ open = false, historyFails = false, persists = true, available = true, named = false, startsForgotRecovery = false, outcomes = [], realmExists = false, nativePresent = false } = {}) {
   const accountIdentifier = named ? 'abc123' : '';
   const state = {
     account: { allAccounts: named ? [{ appId: 'A', accountIdentifier: '', realmId: 'keeper.realm' }] : [] },
   };
   let persistedRoot;
-  const events = [];
+  const events = [], messages = [];
+  const login = loadModule('src/store/reducers/login.ts');
+  state.login = login.initialState;
+  let session = 1;
   let nextId = 0;
   const stage = payload => {
     state.account.tempDetails = payload;
@@ -22,7 +25,7 @@ function fixture({ persists = true, available = true, named = false, startsForgo
     ...effects,
     store: { getState: () => state, dispatch: action => stage(action.payload) },
     RealmDatabase: { exists: () => realmExists },
-    currentBackupAccountSession: () => 1,
+    currentBackupAccountSession: () => session,
     REALM_FILE: 'keeper.realm',
     generateAccountIdentifier: () => accountIdentifier,
     persistor: {
@@ -64,27 +67,43 @@ function fixture({ persists = true, available = true, named = false, startsForgo
         assert.equal(realmId, 'keeper.realm' + accountIdentifier);
         assert.equal(options.isCurrent(), true);
         events.push('realm open');
-        // Stop here. The cold/continue mechanics are exercised in the login and setup-worker harnesses.
-        return { success: false };
+        return { success: open };
+      },
+      createObject() {
+        if (historyFails) throw new Error('synthetic history failure');
       },
     },
+    ...login,
+    setTempDetails: payload => ({ type: 'setTempDetails', payload }),
+    DeviceInfo: { getVersion: () => 'test', getBuildNumber: () => 'test' },
+    setAppVersion: () => ({ type: 'version' }),
+    RealmSchema: {},
+    fetchExchangeRates: () => ({ type: 'rates' }),
+    uaiType: {},
+    uaiChecks: () => ({ type: 'checks' }),
+    getApp() {}, getMessaging() {}, getReleaseTopic() {}, subscribeToTopic() {},
+    connectToNode: () => ({ type: 'connect' }),
   };
-  for (const name of ['setupLoading', 'setTempDetails']) scope[name] = payload => ({ type: name, payload });
   const definitions = functions('src/store/sagas/login.ts', ['signupInFlight', 'credentialsStorageWorker']);
   vm.runInNewContext(ts.transpileModule(definitions, {
     compilerOptions: { target: ts.ScriptTarget.ES2020 },
   }).outputText, scope);
-  const start = (forgot = startsForgotRecovery) => runSaga({
+  const run = (forgot = startsForgotRecovery) => runSaga({
     getState: () => state,
     dispatch(action) {
+      state.login = login.default(state.login, action);
       if (action.type === 'setTempDetails') {
         stage(action.payload);
       }
     },
   }, scope.credentialsStorageWorker, {
-    payload: { passcode: 'synthetic', startsForgotRecovery: forgot, callback: () => events.push('setup failed') },
-  }).toPromise();
-  return { start, events, state };
+    payload: { passcode: 'synthetic', startsForgotRecovery: forgot, callback: message => {
+      messages.push(message);
+      events.push(state.login.hasCreds ? 'startup warning' : 'setup failed');
+    } },
+  });
+  const start = forgot => run(forgot).toPromise();
+  return { start, run, events, messages, state, switchSession: () => { session += 2; } };
 }
 
 for (const named of [false, true]) {
@@ -143,3 +162,46 @@ for (const [name, options] of [
     assert.equal(f.events.filter(event => event === 'native write').length, writes);
   });
 }
+
+test('only the active writer owns loading, duplicate failure clears it and retry commits', async () => {
+  const f = fixture({ open: true, outcomes: ['duplicate'] });
+  const first = f.start();
+  assert.equal(f.state.login.loading.storingCreds, true);
+  const repeated = f.start();
+  assert.equal(f.state.login.loading.storingCreds, true);
+  await Promise.all([first, repeated]);
+  assert.equal(f.state.login.loading.storingCreds, false);
+  assert.equal(f.state.login.hasCreds, false);
+  assert.equal(f.events.filter(event => event === 'setup failed').length, 2);
+  await f.start();
+  assert.equal(f.state.login.loading.storingCreds, false);
+  assert.equal(f.state.login.hasCreds, true);
+  assert.equal(f.events.filter(event => event === 'native write').length, 1);
+  assert.equal(f.events.filter(event => event === 'setup failed').length, 2);
+});
+
+for (const reason of ['cancel', 'session', 'account', 'failure']) {
+  test(`credential loading ends on ${reason} without publishing credentials`, async () => {
+    const f = fixture({ persists: reason !== 'failure' });
+    const task = f.run();
+    assert.equal(f.state.login.loading.storingCreds, true);
+    if (reason === 'cancel') task.cancel();
+    if (reason === 'session') f.switchSession();
+    if (reason === 'account') f.state.account.allAccounts = [];
+    await task.toPromise();
+    assert.equal(f.state.login.loading.storingCreds, false);
+    assert.equal(f.state.login.hasCreds, false);
+    assert.equal(f.events.includes('native write'), false);
+    assert.equal(f.events.filter(event => event === 'setup failed').length, reason === 'session' ? 0 : 1);
+  });
+}
+
+test('late startup errors are reported without clearing committed credentials', async () => {
+  const f = fixture({ open: true, historyFails: true });
+  await f.start();
+  assert.equal(f.state.login.loading.storingCreds, false);
+  assert.equal(f.state.login.hasCreds, true);
+  assert.equal(f.events.includes('setup failed'), false);
+  assert.equal(f.events.filter(event => event === 'startup warning').length, 1);
+  assert.deepEqual(f.messages, ['Passcode saved, but some startup tasks could not finish.']);
+});

@@ -15,7 +15,10 @@ const existingSession = () => ({
 });
 let mockState: any;
 
-jest.mock('@react-navigation/native', () => ({ useNavigation: () => mockNavigation }));
+jest.mock('@react-navigation/native', () => ({
+  useNavigation: () => mockNavigation,
+  useIsFocused: () => true,
+}));
 jest.mock('react-redux', () => ({ useDispatch: () => mockDispatch }));
 jest.mock('src/store/hooks', () => ({ useAppSelector: (selector) => selector(mockState) }));
 jest.mock('src/store/reducers/vaults', () => ({

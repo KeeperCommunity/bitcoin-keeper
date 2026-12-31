@@ -50,6 +50,7 @@ export function useSendRefresh(
   const status = useAppSelector((s) => s.wallet.refreshRequests[attempt]);
   const syncing = useAppSelector((s) => s.wallet.walletSyncing[sender?.id]);
   const pending = status === 'pending';
+  const vaultBroadcast = mode === 'broadcast' && sender?.entityKind === EntityKind.VAULT;
   const draft = useAppSelector((s) => priority && s.sendAndReceive);
   const originalPhase = useRef(draft?.sendPhaseOne);
   const scope = useRef(null);
@@ -128,7 +129,8 @@ export function useSendRefresh(
     signedDraft.current = mode === 'broadcast' ? draft.sendPhaseTwo : null;
     store.dispatch(startRefreshRequest(id));
     setAttempt(id);
-    store.dispatch(refreshWallets([sender], { hardRefresh: true, sendAttempt: id }, id));
+    const options = { hardRefresh: true, sendAttempt: id, ...(vaultBroadcast && { vaultBroadcast }) };
+    store.dispatch(refreshWallets([sender], options, id));
   }
 
   useEffect(() => {
@@ -231,7 +233,8 @@ export function useSendRefresh(
 
   useEffect(() => {
     if (!focused || !attempt || !ownsAttempt()) return;
-    if (status === 'failure') showToast(error.sendSyncRetry);
+    if (status === 'failure')
+      showToast(vaultBroadcast ? error.vaultBroadcastSyncFailed : error.sendSyncRetry);
     if (status === 'success' && mode === 'broadcast' && current() && check())
       showToast(error.sendBroadcastReady);
   }, [attempt, status]);

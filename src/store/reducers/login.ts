@@ -4,6 +4,7 @@ export interface ElectrumClientConnectionStatusPayload {
   successful: boolean;
   connectedTo?: string;
   error?: string;
+  vaultBroadcast?: boolean;
 }
 
 export const initialState: {
@@ -31,6 +32,7 @@ export const initialState: {
     success: boolean;
     connectedTo: string;
     failed: boolean;
+    vaultBroadcast?: boolean;
     error: string;
     setElectrumNotConnectedErr: string;
   };
@@ -65,6 +67,9 @@ export const initialState: {
   },
   hasDeepLink: null,
 };
+
+export const shouldNotifyHome = (status: typeof initialState.electrumClientConnectionStatus) =>
+  status.failed && !status.vaultBroadcast;
 
 const loginSlice = createSlice({
   name: 'login',
@@ -102,7 +107,11 @@ const loginSlice = createSlice({
     pinChangedFailed: (state, action: PayloadAction<boolean>) => {
       state.pinChangedFailed = action.payload;
     },
+    finishStoringCreds: (state) => {
+      state.loading.storingCreds = false;
+    },
     setupLoading: (state, action: PayloadAction<string>) => {
+      if (action.payload === 'storingCreds') state.loading.storingCreds = true;
       const isFailed =
         action.payload === 'authenticating' && !state.loading[action.payload] === true
           ? false
@@ -137,6 +146,7 @@ const loginSlice = createSlice({
         success: action.payload.successful,
         connectedTo: action.payload.connectedTo,
         failed: !action.payload.successful,
+        vaultBroadcast: action.payload.vaultBroadcast,
         error: action.payload.error,
         setElectrumNotConnectedErr: '',
       };
@@ -172,6 +182,7 @@ export const {
   setCredStored,
   setPendingSetupResume,
   setupLoading,
+  finishStoringCreds,
   setKey,
   setAppCreationError,
   setRecepitVerificationError,

@@ -1,15 +1,18 @@
 import React from 'react';
 import { act, create, ReactTestRenderer } from 'react-test-renderer';
-import { TouchableOpacity } from 'react-native';
+import { Dimensions, TouchableOpacity } from 'react-native';
 import LoginScreen from 'src/screens/LoginScreen/Login';
 import CreatePin from 'src/screens/LoginScreen/CreatePin';
 import PasscodeVerify from 'src/components/Modal/PasscodeVerify';
 import KeyPadView from 'src/components/AppNumPad/KeyPadView';
 import PinDotView from 'src/components/AppPinInput/PinDotView';
 import PinInputsView from 'src/components/AppPinInput/PinInputsView';
+import KeeperModal from 'src/components/KeeperModal';
 import Buttons from 'src/components/Buttons';
 
 const mockDispatch = jest.fn();
+const mockToast = jest.fn();
+const mockSensor = jest.fn();
 const mockCreateSignature = jest.fn();
 const mockBeginBiometricChallenge = jest.fn();
 const mockCancelBiometricChallenge = jest.fn();
@@ -19,6 +22,7 @@ let mockBackupSession = 0;
 const mockState = {
   login: {
     hasCreds: false,
+    loading: { storingCreds: false },
     authenticationFailed: false,
     isAuthenticated: false,
     credsAuthenticatedError: '',
@@ -48,7 +52,7 @@ jest.mock('src/context/Localization/LocContext', () => ({
   LocalizationContext: require('react').createContext({
     translations: {
       common: { proceed: 'Proceed', create: 'Create' },
-      login: { Incorrect: 'Incorrect PIN' },
+      login: { Incorrect: 'Incorrect PIN', savingPasscode: 'Saving passcode…' },
       error: {},
     },
   }),
@@ -57,19 +61,27 @@ jest.mock('@gluestack-ui/themed-native-base', () => ({
   Box: require('react-native').View,
   View: require('react-native').View,
   StatusBar: () => null,
+  Modal: { Header: require('react-native').View, Body: require('react-native').View },
   useColorMode: () => ({ colorMode: 'light' }),
 }));
+jest.mock('src/assets/images/biometric-icon.svg', () => () => null);
 jest.mock('src/components/KeeperText', () => require('react-native').Text);
 jest.mock('src/components/AppNumPad/KeyPadView', () => jest.fn(() => null));
 jest.mock('src/components/AppPinInput/PinDotView', () => jest.fn(() => null));
 jest.mock('src/components/AppPinInput/PinInputsView', () => jest.fn(() => null));
-jest.mock('src/components/KeeperModal', () => () => null);
+jest.mock(
+  'react-native-modal',
+  () => (props) => require('react').createElement('NativeModal', props, props.children)
+);
+jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }));
+jest.mock('src/hooks/useKeyboard', () => ({ useKeyboard: () => false }));
+jest.mock('src/components/Switch/CurrencyTypeSwitch', () => () => null);
 jest.mock('src/components/ThemedColor/ThemedColor', () => () => '#000');
 jest.mock('src/components/ThemedSvg.tsx/ThemedSvg', () => () => null);
 jest.mock('src/components/Loader', () => () => null);
 jest.mock('src/components/BounceLoader', () => () => null);
 jest.mock('src/components/TestnetIndicator', () => () => null);
-jest.mock('src/hooks/useToastMessage', () => () => ({ showToast: jest.fn() }));
+jest.mock('src/hooks/useToastMessage', () => () => ({ showToast: mockToast }));
 jest.mock('src/constants/defaultData', () => ({ getSecurityTip: () => ({}) }));
 jest.mock('src/constants/Bitcoin', () => ({ isTestnet: () => false }));
 jest.mock('src/services/rest/RestClient', () => ({
@@ -83,7 +95,10 @@ jest.mock('src/services/backend/Relay', () => ({
   default: { getAccountManagerDetails: jest.fn(async () => null) },
 }));
 jest.mock('react-native-biometrics', () =>
-  jest.fn(() => ({ createSignature: (...args: unknown[]) => mockCreateSignature(...args) }))
+  jest.fn(() => ({
+    isSensorAvailable: mockSensor,
+    createSignature: (...args: unknown[]) => mockCreateSignature(...args),
+  }))
 );
 jest.mock('@react-native-firebase/app', () => ({ getApp: jest.fn() }));
 jest.mock('@react-native-firebase/messaging', () => ({
@@ -114,7 +129,15 @@ function mount(component: React.ReactElement) {
 }
 beforeEach(() => {
   jest.useFakeTimers();
+  const remove: () => void = jest.fn();
+  jest
+    .spyOn(Dimensions, 'addEventListener')
+    .mockReturnValue({ remove } as ReturnType<typeof Dimensions.addEventListener>);
   mockDispatch.mockClear();
+  mockToast.mockClear();
+  mockState.login.hasCreds = false;
+  mockState.login.loading.storingCreds = false;
+  mockState.account.allAccounts = [];
   mockCreateSignature.mockReset();
   mockBeginBiometricChallenge.mockReset().mockImplementation(async (appId: string) => ({
     payload: `disposable-challenge:${appId}`,
@@ -563,4 +586,228 @@ describe('PIN entry under batched rapid taps', () => {
       expect(close).toHaveBeenCalledTimes(forced);
     }
   );
+});
+
+describe('CreatePin save lifetime', () => {
+  const navigation = { replace: jest.fn() };
+  const view = (isForgot = false) => (
+    <CreatePin navigation={navigation} route={{ params: { isForgot } }} />
+  );
+  const createButton = () => screen.root.findAllByType(Buttons)[0].props;
+  const hideModal = () => {
+    const native = screen.root.findByType('NativeModal' as any);
+    expect(native.props.isVisible).toBe(false);
+    native.props.onModalHide();
+  };
+  const reminder = () => screen.root.findAllByType(KeeperModal)[0].props;
+  const biometric = () => screen.root.findAllByType(KeeperModal)[1].props;
+  const writes = () => mockDispatch.mock.calls.filter(([a]) => a.type === 'STORE_CREDS');
+  const open = (forgot = false) => {
+    navigation.replace.mockClear();
+    mount(view(forgot));
+    enter('11111111');
+    const press = createButton().primaryCallback;
+    act(() => {
+      press();
+      press();
+    });
+    expect(reminder().visible).toBe(true);
+    return reminder().buttonCallback;
+  };
+  const success = (forgot = false) => {
+    mockState.login.hasCreds = true;
+    screen.update(view(forgot));
+  };
+
+  test('deferred storage locks Create, Continue, Back and keypad, then cancel waits for hide', async () => {
+    let finish!: () => void;
+    const storage = new Promise<void>((resolve) => { finish = resolve; }).then(() => success());
+    const submit = open();
+    const back = reminder().secondaryCallback;
+    act(() => {
+      submit();
+      submit();
+      back();
+    });
+    expect(reminder().visible).toBe(false);
+    expect(screen.root.findAllByProps({ testID: 'btn_primaryText' })[0].props).toMatchObject({
+      disabled: true,
+      accessibilityLabel: 'Saving passcode…',
+      accessibilityState: { busy: true },
+    });
+    expect(screen.root.findAllByProps({ testID: 'activityIndicator' }).length).toBeGreaterThan(0);
+    act(hideModal);
+    const status = () => screen.root.findByProps({ accessibilityLiveRegion: 'polite' });
+    expect(status().props.children).toBe('Saving passcode…');
+    expect(status().props.numberOfLines).toBe(1);
+    expect(screen.root.findByProps({ testID: 'activityIndicator' })).toBeTruthy();
+    act(() => {
+      createButton().primaryCallback();
+      submit();
+    });
+    erase(2);
+    enter('22');
+    expect(screen.root.findAllByType(PinDotView)[1].props.passCode).toBe('1111');
+    expect(keypad().disabled).toBe(true);
+    expect(writes()).toHaveLength(1);
+    expect(reminder().visible).toBe(false);
+    await act(async () => {
+      finish();
+      await storage;
+    });
+    expect(createButton().primaryLoading).toBe(false);
+    expect(status().props.children).not.toBe('Saving passcode…');
+    expect(biometric().visible).toBe(true);
+    const cancel = biometric().secondaryCallback;
+    act(() => {
+      cancel();
+      cancel();
+      biometric().buttonCallback();
+    });
+    expect(navigation.replace).not.toHaveBeenCalled();
+    act(() => {
+      hideModal();
+      hideModal();
+    });
+    expect(navigation.replace).toHaveBeenCalledTimes(1);
+    expect(navigation.replace).toHaveBeenCalledWith('OnBoardingSlides');
+  });
+
+  test('immediate success waits for both native dismissals before enrollment', async () => {
+    const submit = open();
+    act(() => {
+      submit();
+      success();
+    });
+    expect(biometric().visible).toBe(false);
+    act(hideModal);
+    expect(biometric().visible).toBe(true);
+    mockSensor.mockResolvedValue({ available: false });
+    act(() => biometric().buttonCallback());
+    expect(mockSensor).not.toHaveBeenCalled();
+    await act(async () => {
+      hideModal();
+      hideModal();
+    });
+    expect(mockSensor).toHaveBeenCalledTimes(1);
+    act(() => screen.unmount());
+    act(() => jest.runOnlyPendingTimers());
+    expect(navigation.replace).not.toHaveBeenCalled();
+  });
+
+  test('a startup warning after commit cannot reopen passcode entry', () => {
+    const submit = open();
+    act(() => submit());
+    act(hideModal);
+    act(() => success());
+    const report = writes()[0][0].payload.callback;
+    act(() => {
+      report('Passcode saved, but some startup tasks could not finish.');
+      report('Late');
+      createButton().primaryCallback();
+      submit();
+    });
+    expect(mockToast).toHaveBeenCalledTimes(1);
+    expect(mockToast).toHaveBeenCalledWith('Passcode saved, but some startup tasks could not finish.');
+    expect(biometric().visible).toBe(true);
+    expect(createButton().primaryDisable).toBe(true);
+    expect(writes()).toHaveLength(1);
+  });
+
+  test('Back cannot submit and a fast failure permits one retry, ignoring old callbacks', () => {
+    const submit = open();
+    act(() => {
+      reminder().secondaryCallback();
+      submit();
+    });
+    expect(writes()).toHaveLength(0);
+    act(hideModal);
+    act(() => createButton().primaryCallback());
+    act(() => submit());
+    expect(writes()).toHaveLength(0);
+    act(() => reminder().buttonCallback());
+    const fail = writes()[0][0].payload.callback;
+    act(() => fail('Duplicate'));
+    expect(mockToast).not.toHaveBeenCalled();
+    act(hideModal);
+    expect(mockToast).toHaveBeenCalledWith('Duplicate');
+    expect(createButton().primaryDisable).toBe(false);
+    act(() => createButton().primaryCallback());
+    act(() => reminder().buttonCallback());
+    act(hideModal);
+    act(() => fail('Late'));
+    expect(writes()).toHaveLength(2);
+    expect(mockToast).toHaveBeenCalledTimes(1);
+    expect(createButton().primaryLoading).toBe(true);
+    act(() => writes()[1][0].payload.callback('Unavailable'));
+    expect(createButton().primaryDisable).toBe(false);
+    expect(mockToast).toHaveBeenCalledTimes(2);
+  });
+
+  test.each([true, false])(
+    'routes once after hide for an existing profile, forgot=%s',
+    (forgot) => {
+      mockState.account.allAccounts = [{}] as any;
+      const submit = open(forgot);
+      act(() => {
+        submit();
+        success(forgot);
+      });
+      expect(writes()[0][0].payload.startsForgotRecovery).toBe(forgot);
+      expect(navigation.replace).not.toHaveBeenCalled();
+      act(() => {
+        hideModal();
+        hideModal();
+      });
+      expect(biometric().visible).toBe(false);
+      expect(navigation.replace).toHaveBeenCalledTimes(1);
+      expect(navigation.replace.mock.calls[0][0]).toBe(forgot ? 'LoginStack' : 'OnBoardingSlides');
+    }
+  );
+
+  test('a remount reflects an existing write and resumes without a second submission', () => {
+    mockState.login.loading.storingCreds = true;
+    mount(view());
+    expect(createButton().primaryLoading).toBe(true);
+    expect(keypad().disabled).toBe(true);
+    mockState.login.loading.storingCreds = false;
+    act(() => success());
+    expect(biometric().visible).toBe(true);
+    expect(writes()).toHaveLength(0);
+  });
+
+  test('session change discards input and stale callbacks after the writer exits', () => {
+    const submit = open();
+    act(() => submit());
+    act(hideModal);
+    mockBackupSession += 2;
+    mockState.login.loading.storingCreds = true;
+    act(() => screen.update(view()));
+    expect(keypad().disabled).toBe(true);
+    mockState.login.loading.storingCreds = false;
+    act(() => screen.update(view()));
+    act(() => writes()[0][0].payload.callback('Late'));
+    expect(input()).toBe('');
+    expect(keypad().disabled).toBe(false);
+    expect(mockToast).not.toHaveBeenCalled();
+  });
+
+  test.each(['unmount', 'session'])('ignores late completion after %s', (reason) => {
+    const submit = open();
+    act(() => submit());
+    const hide = reminder().onModalHide;
+    if (reason === 'unmount') act(() => screen.unmount());
+    else mockBackupSession += 2;
+    act(() => {
+      hide();
+      writes()[0][0].payload.callback('Late');
+    });
+    if (reason === 'session') {
+      act(() => success());
+      expect(biometric().visible).toBe(false);
+      expect(createButton().primaryLoading).toBe(false);
+    }
+    expect(mockToast).not.toHaveBeenCalled();
+    expect(navigation.replace).not.toHaveBeenCalled();
+  });
 });

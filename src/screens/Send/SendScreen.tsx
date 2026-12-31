@@ -8,7 +8,7 @@ import {
   Pressable,
 } from 'react-native';
 import { Box, useColorMode } from '@gluestack-ui/themed-native-base';
-import React, { useContext, useEffect, useMemo, useState } from 'react';
+import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { hp, windowHeight, wp } from 'src/constants/responsive';
 import Text from 'src/components/KeeperText';
 import Colors from 'src/theme/Colors';
@@ -24,7 +24,16 @@ import ArrowIcon from 'src/assets/images/icon_arrow.svg';
 import RemoveIcon from 'src/assets/images/remove-green-icon.svg';
 import RemoveIconDark from 'src/assets/images/remove-white-icon.svg';
 import { LocalizationContext } from 'src/context/Localization/LocContext';
-import { EntityKind, PaymentInfoKind, VaultType, VisibilityType } from 'src/services/wallets/enums';
+import {
+  EntityKind,
+  PaymentInfoKind,
+  VaultType,
+  VisibilityType,
+  WalletType,
+} from 'src/services/wallets/enums';
+import { useRealm } from '@realm/react';
+import { RealmSchema } from 'src/storage/realm/enum';
+import { getJSONFromRealmObject } from 'src/storage/realm/utils';
 import ScreenWrapper from 'src/components/ScreenWrapper';
 import { Wallet } from 'src/services/wallets/interfaces/wallet';
 import WalletUtilities from 'src/services/wallets/operations/utils';
@@ -35,9 +44,8 @@ import { useNavigation, CommonActions, StackActions } from '@react-navigation/na
 import { MiniscriptTxSelectedSatisfier, Vault } from 'src/services/wallets/interfaces/vault';
 import useToastMessage from 'src/hooks/useToastMessage';
 import ToastErrorIcon from 'src/assets/images/toast_error.svg';
-import WalletOperations from 'src/services/wallets/operations';
+import { checkedAddress } from 'src/screens/Recieve/checkedAddress';
 import { UTXO } from 'src/services/wallets/interfaces';
-import idx from 'idx';
 import Buttons from 'src/components/Buttons';
 import LoginMethod from 'src/models/enums/LoginMethod';
 import useIsSmallDevices from 'src/hooks/useSmallDevices';
@@ -60,17 +68,108 @@ import ThemedColor from 'src/components/ThemedColor/ThemedColor';
 import HexagonIcon from 'src/components/HexagonIcon';
 import { useSendRefresh } from './useSendRefresh';
 
-function SendScreen({ route }) {
+type Sender = Wallet | Vault;
+
+// A managed route object can change along with the stored row. Capture just
+// the original identity and archive state, never a reference to the live object.
+function senderKey(sender: Sender & { isValid?: () => boolean }) {
+  try {
+    if (!sender || (sender.isValid && !sender.isValid())) return null;
+    const { id, entityKind, networkType } = sender;
+    if (!id || !networkType) return null;
+    if (entityKind !== EntityKind.WALLET && entityKind !== EntityKind.VAULT) return null;
+    return JSON.stringify([
+      id,
+      entityKind,
+      networkType,
+      entityKind === EntityKind.VAULT && (sender as Vault).archived,
+    ]);
+  } catch {
+    return null;
+  }
+}
+
+function readSender(
+  realm: ReturnType<typeof useRealm>,
+  requested: Sender,
+  network: Sender['networkType'],
+  originalKey: string
+): Sender | null {
+  try {
+    if (!originalKey || senderKey(requested) !== originalKey || realm.isClosed) return null;
+    const { id, entityKind, networkType } = requested;
+    if (!network || networkType !== network) return null;
+    const schema = entityKind === EntityKind.WALLET ? RealmSchema.Wallet : RealmSchema.Vault;
+    const row = realm.objectForPrimaryKey(schema, id);
+    if (!row?.isValid()) return null;
+    const current = getJSONFromRealmObject(row) as unknown as Sender;
+    if (
+      // Existing archived vaults may withdraw, but changing archive state invalidates Send.
+      senderKey(current) !== originalKey ||
+      !Number.isFinite(current.specs?.balances?.confirmed) ||
+      !Number.isFinite(current.specs?.balances?.unconfirmed)
+    ) {
+      return null;
+    }
+    if (entityKind === EntityKind.WALLET) {
+      if (current.type !== WalletType.DEFAULT && current.type !== WalletType.IMPORTED) return null;
+    } else if (!(current as Vault).scheme?.m) {
+      return null;
+    }
+    return current;
+  } catch {
+    // A closed Realm or invalidated object cannot supply a sender.
+    return null;
+  }
+}
+
+const watchOnly = (sender: Sender) =>
+  sender.entityKind === EntityKind.WALLET && !(sender as Wallet).specs.xpriv;
+
+function SendScreen({ route }: { route: { params?: { sender?: Sender } } }) {
+  const { translations } = useContext(LocalizationContext);
+  const network = useAppSelector((state) => state.settings.bitcoinNetworkType);
+  const { wallets } = useWallets({ getAll: true });
+  const { allVaults: vaults } = useVault({});
+  const realm = useRealm();
+  const requested = route?.params?.sender;
+  const originalKey = useRef(senderKey(requested)).current;
+  const sender = readSender(realm, requested, network, originalKey);
+  if (!sender) {
+    return (
+      <ScreenWrapper>
+        <WalletHeader title={translations.wallet.walletUnavailable} />
+      </ScreenWrapper>
+    );
+  }
+  return (
+    <SendContent
+      key={originalKey}
+      route={route}
+      sender={sender}
+      wallets={wallets}
+      vaults={vaults}
+    />
+  );
+}
+
+function SendContent({
+  route,
+  sender,
+  wallets,
+  vaults,
+}: {
+  route: any;
+  sender: Sender;
+  wallets: Wallet[];
+  vaults: Vault[];
+}) {
   const { colorMode } = useColorMode();
   const navigation = useNavigation();
   const { showToast } = useToastMessage();
   const dispatch = useDispatch();
-  const { wallets } = useWallets({ getAll: true });
-  const { allVaults: vaults } = useVault({});
   const allWallets = useMemo(() => [...wallets, ...vaults], [wallets, vaults]);
-  const [isSendToWalletDisabled, setIsSendToWalletDisabled] = useState(false);
   const {
-    sender,
     selectedUTXOs = [],
     parentScreen,
     isSendMax,
@@ -83,7 +182,6 @@ function SendScreen({ route }) {
     miniscriptSelectedSatisfier = null,
     selectedWalletIdFromSelection = null,
   } = route.params as {
-    sender: Wallet | Vault;
     selectedUTXOs?: UTXO[];
     parentScreen?: string;
     isSendMax?: boolean;
@@ -107,6 +205,8 @@ function SendScreen({ route }) {
   const { common, error: errorTranslation, wallet: walletTranslation, settings } = translations;
   const [paymentInfo, setPaymentInfo] = useState('');
   const [note, setNote] = useState(txNote);
+  const realm = useRealm();
+  const activeSelection = useRef<Wallet | Vault>(null);
   const [selectedWallet, setSelectedWallet] = useState<Wallet | Vault>(null);
   const [showHealthCheckModal, setShowHealthCheckModal] = useState(false);
   const network = WalletUtilities.getNetworkByType(sender.networkType);
@@ -128,14 +228,36 @@ function SendScreen({ route }) {
   const [localTotalRecipients, setLocalTotalRecipients] = useState(totalRecipients);
   const HexagonIconColor = ThemedColor({ name: 'HexagonIcon' });
 
-  const visibleWallets = useMemo(
-    () =>
-      allWallets.filter(
-        (wallet) =>
-          wallet.presentationData.visibility !== VisibilityType.HIDDEN && wallet.id !== sender.id
-      ),
-    [allWallets, sender.id]
-  );
+  const eligible = (item: Wallet | Vault) =>
+    !!item?.id &&
+    item.id !== sender.id &&
+    item.networkType === sender.networkType &&
+    item.presentationData?.visibility === VisibilityType.DEFAULT &&
+    (item.entityKind === EntityKind.WALLET
+      ? item.type === WalletType.DEFAULT || item.type === WalletType.IMPORTED
+      : item.entityKind === EntityKind.VAULT &&
+        item.type !== VaultType.CANARY &&
+        !(item as Vault).archived);
+  const hasInternalRecipient = allWallets.some(eligible);
+
+  // A write can precede the next hook render, including while the health modal is open.
+  const currentRecipient = (selection: Wallet | Vault): Wallet | Vault | null => {
+    if (selection !== activeSelection.current || !eligible(selection) || realm.isClosed) return null;
+    const schema =
+      selection.entityKind === EntityKind.WALLET ? RealmSchema.Wallet : RealmSchema.Vault;
+    const row = realm.objectForPrimaryKey(schema, selection.id);
+    if (!row?.isValid()) return null;
+    const current = getJSONFromRealmObject(row) as unknown as Wallet | Vault;
+    if (
+      !eligible(current) ||
+      current.id !== selection.id ||
+      current.entityKind !== selection.entityKind ||
+      (current.entityKind === EntityKind.VAULT && !(current as Vault).scheme?.m)
+    ) {
+      return null;
+    }
+    return current;
+  };
 
   useEffect(() => {
     const reset = InteractionManager.runAfterInteractions(() => {
@@ -144,39 +266,44 @@ function SendScreen({ route }) {
     return () => reset.cancel();
   }, []);
 
+  const isWatchOnly = watchOnly(sender);
+  const migrationId =
+    sender.entityKind === EntityKind.VAULT && (sender as Vault).isMigrating
+      ? (sender as Vault).archivedId
+      : null;
+
+  // Refreshing the sender snapshot must not reset a selection or dismiss a health check.
   useEffect(() => {
-    if (sender.entityKind === EntityKind.WALLET) {
-      // disabling send flow for watch-only wallets
-      const isWatchOnly = !idx(sender as Wallet, (_) => _.specs.xpriv);
-      if (isWatchOnly) {
-        showToast(errorTranslation.cannotSendViaWatchOnly, <ToastErrorIcon />);
-        navigation.goBack();
+    if (isWatchOnly) {
+      showToast(errorTranslation.cannotSendViaWatchOnly, <ToastErrorIcon />);
+      navigation.goBack();
+    }
+    if (migrationId) {
+      const newVault = vaults
+        .slice()
+        .reverse()
+        .find((vault) => eligible(vault) && vault.archivedId === migrationId);
+      if (newVault) {
+        showToast(errorTranslation.automaticallySelected);
+        handleSelectWallet(newVault);
       }
     }
-    if (sender.entityKind === EntityKind.VAULT) {
-      if ((sender as Vault).isMigrating) {
-        const newVault = vaults
-          .reverse()
-          .find(
-            (vault) =>
-              vault.id !== sender.id &&
-              !vault.archived &&
-              vault.archivedId === (sender as Vault).archivedId
-          );
-        if (newVault) {
-          showToast(errorTranslation.automaticallySelected);
-          handleSelectWallet(newVault);
-        }
+  }, [isWatchOnly, migrationId]);
+
+  useEffect(() => {
+    if (!internalRecipientWallet) return;
+    const item = internalRecipientWallet;
+    if ('isValid' in item && typeof item.isValid === 'function') {
+      // Never retain a managed route record that can be invalidated on deletion.
+      if (!item.isValid()) {
+        handleSelectWallet(null);
+        showToast(walletTranslation.walletUnavailable, <ToastErrorIcon />);
+        return;
       }
+      handleSelectWallet(getJSONFromRealmObject(item) as unknown as Wallet | Vault);
+    } else {
+      handleSelectWallet(item);
     }
-  }, [sender]);
-
-  useEffect(() => {
-    setIsSendToWalletDisabled(visibleWallets.length <= 0);
-  }, [visibleWallets]);
-
-  useEffect(() => {
-    if (internalRecipientWallet) handleSelectWallet(internalRecipientWallet);
   }, [internalRecipientWallet]);
 
   useEffect(() => {
@@ -184,10 +311,10 @@ function SendScreen({ route }) {
       return;
     }
 
-    const selected = allWallets.find((wallet) => wallet.id === selectedWalletIdFromSelection);
-    if (selected) {
-      handleSelectWallet(selected);
-    }
+    const matches = allWallets.filter((item) => item.id === selectedWalletIdFromSelection);
+    const selected = matches.length === 1 && eligible(matches[0]) ? matches[0] : null;
+    handleSelectWallet(selected);
+    if (!selected) showToast(walletTranslation.walletUnavailable, <ToastErrorIcon />);
 
     navigation.setParams({
       ...route.params,
@@ -195,12 +322,15 @@ function SendScreen({ route }) {
     });
   }, [selectedWalletIdFromSelection, allWallets]);
 
-  const handleSelectWallet = (wallet) => {
+  const handleSelectWallet = (wallet: Wallet | Vault | null) => {
+    // Give even a re-selection of the same row a distinct callback lifetime.
+    activeSelection.current = wallet ? { ...wallet } : null;
+    setShowHealthCheckModal(false);
     setPaymentInfo('');
-    setSelectedWallet(wallet);
+    setSelectedWallet(activeSelection.current);
   };
 
-  const navigateToNext = (address: string, amount?: string, recipient?: Wallet | Vault) => {
+  const navigateToNext = (current: Sender, address: string, amount?: string, recipient?: Sender) => {
     if (!entry.ownsAttempt()) {
       showToast(errorTranslation.sendSyncRetry, <ToastErrorIcon />);
       return;
@@ -219,7 +349,7 @@ function SendScreen({ route }) {
 
     navigation.dispatch(
       StackActions.push('AddSendAmount', {
-        sender,
+        sender: current,
         internalRecipients,
         address,
         amount,
@@ -237,11 +367,8 @@ function SendScreen({ route }) {
   };
 
   const handleSelectWalletPress = () => {
-    if (isSendToWalletDisabled) {
-      return;
-    }
-
     if (!selectedWallet) {
+      if (!hasInternalRecipient) return;
       navigation.dispatch(
         CommonActions.navigate({
           name: 'SelectWallet',
@@ -252,7 +379,7 @@ function SendScreen({ route }) {
         })
       );
     } else {
-      setSelectedWallet(null);
+      handleSelectWallet(null);
     }
   };
 
@@ -307,17 +434,17 @@ function SendScreen({ route }) {
     }
   };
 
-  const validateAddress = (info: string) => {
+  const validateAddress = (info: string, current: Sender) => {
     info = info.trim();
     let { type: paymentInfoKind, address, amount } = WalletUtilities.addressDiff(info, network);
     amount = satsEnabled ? Math.trunc(amount * 1e8) : amount;
 
     switch (paymentInfoKind) {
       case PaymentInfoKind.ADDRESS:
-        navigateToNext(address, amount ? amount.toString() : null, null);
+        navigateToNext(current, address, amount ? amount.toString() : null, null);
         break;
       case PaymentInfoKind.PAYMENT_URI:
-        navigateToNext(address, amount ? amount.toString() : null, null);
+        navigateToNext(current, address, amount ? amount.toString() : null, null);
         break;
       default:
         Keyboard.dismiss();
@@ -325,19 +452,43 @@ function SendScreen({ route }) {
     }
   };
   const handleProceed = (skipHealthCheck = false) => {
+    if (!entry.ownsAttempt()) {
+      showToast(errorTranslation.sendSyncRetry, <ToastErrorIcon />);
+      return;
+    }
+    // A write may precede the next render, including while the health modal is open.
+    const current = readSender(realm, route?.params?.sender, sender.networkType, senderKey(sender));
+    if (!current) {
+      showToast(walletTranslation.walletUnavailable, <ToastErrorIcon />);
+      return;
+    }
+    if (watchOnly(current)) {
+      showToast(errorTranslation.cannotSendViaWatchOnly, <ToastErrorIcon />);
+      return;
+    }
     if (selectedWallet) {
+      const recipient = currentRecipient(selectedWallet);
+      if (!recipient) {
+        showToast(walletTranslation.walletUnavailable, <ToastErrorIcon />);
+        return;
+      }
       if (
-        selectedWallet.entityKind === EntityKind.VAULT &&
+        recipient.entityKind === EntityKind.VAULT &&
         !skipHealthCheck &&
-        pendingHealthCheckCount >= (selectedWallet as Vault).scheme.m
+        pendingHealthCheckCount >= (recipient as Vault).scheme.m
       ) {
         setShowHealthCheckModal(true);
       } else {
-        navigateToNext(WalletOperations.getNextFreeAddress(selectedWallet), null, selectedWallet);
+        const address = checkedAddress(recipient, sender.networkType, 'next');
+        if (!address) {
+          showToast(walletTranslation.walletUnavailable, <ToastErrorIcon />);
+          return;
+        }
+        navigateToNext(current, address, null, recipient);
       }
     } else if (paymentInfo) {
       try {
-        validateAddress(paymentInfo);
+        validateAddress(paymentInfo, current);
       } catch (error) {
         showToast(errorTranslation.invalidBitCoinAddress, <ToastErrorIcon />);
       }
@@ -438,28 +589,27 @@ function SendScreen({ route }) {
               )}
 
               <Box style={styles.sendToWalletContainer}>
-                <Pressable onPress={handleSelectWalletPress} disabled={isSendToWalletDisabled}>
-                  <Box
-                    flexDirection="row"
-                    justifyContent="space-between"
-                    alignItems="center"
-                    style={[
-                      styles.sendToWalletWrapper,
-                      isSendToWalletDisabled && styles.disabledButton,
-                    ]}
-                  >
-                    <Text color={`${colorMode}.primaryText`}>Send to one of your wallets</Text>
-                    {!selectedWallet ? (
-                      <ArrowIcon opacity={isSendToWalletDisabled ? 0.5 : 1} />
-                    ) : isDarkMode ? (
-                      <RemoveIconDark />
-                    ) : (
-                      <RemoveIcon />
-                    )}
-                  </Box>
-                </Pressable>
+                {(hasInternalRecipient || selectedWallet) && (
+                  <Pressable onPress={handleSelectWalletPress}>
+                    <Box
+                      flexDirection="row"
+                      justifyContent="space-between"
+                      alignItems="center"
+                      style={styles.sendToWalletWrapper}
+                    >
+                      <Text color={`${colorMode}.primaryText`}>Send to one of your wallets</Text>
+                      {!selectedWallet ? (
+                        <ArrowIcon />
+                      ) : isDarkMode ? (
+                        <RemoveIconDark />
+                      ) : (
+                        <RemoveIcon />
+                      )}
+                    </Box>
+                  </Pressable>
+                )}
                 {selectedWallet && (
-                  <Pressable onPress={navigateToSelectWallet}>
+                  <Pressable onPress={navigateToSelectWallet} disabled={!hasInternalRecipient}>
                     <Box
                       flexDirection="row"
                       justifyContent="space-between"
@@ -476,10 +626,12 @@ function SendScreen({ route }) {
                           />
                         </Box>
                         <Text color={`${colorMode}.primaryText`}>
-                          {selectedWallet?.presentationData.name}
+                          {selectedWallet?.presentationData?.name}
                         </Text>
                       </Box>
-                      <Text color={`${colorMode}.greenText`}>Change Wallet</Text>
+                      {hasInternalRecipient && (
+                        <Text color={`${colorMode}.greenText`}>Change Wallet</Text>
+                      )}
                     </Box>
                   </Pressable>
                 )}
@@ -538,6 +690,7 @@ function SendScreen({ route }) {
         pendingHealthCheckCount={pendingHealthCheckCount}
         setPendingHealthCheckCount={setPendingHealthCheckCount}
         primaryButtonCallback={() => {
+          if (!showHealthCheckModal || selectedWallet !== activeSelection.current) return;
           setShowHealthCheckModal(false);
           handleProceed(true);
         }}
@@ -585,9 +738,6 @@ const styles = StyleSheet.create({
   },
   sendToWalletContainer: {
     gap: 10,
-  },
-  disabledButton: {
-    opacity: 0.5,
   },
 });
 export default SentryErrorBoundary(SendScreen);

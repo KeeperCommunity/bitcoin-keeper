@@ -2,8 +2,9 @@ import { Pressable, StyleSheet } from 'react-native';
 import { Box, HStack, useColorMode, VStack } from '@gluestack-ui/themed-native-base';
 import React, { useContext, useEffect, useState } from 'react';
 import { useDispatch } from 'react-redux';
-import { CommonActions, useNavigation } from '@react-navigation/native';
-import AddWalletIcon from 'src/assets/images/addWallet_illustration.svg';
+import { CommonActions, useIsFocused, useNavigation } from '@react-navigation/native';
+import ScreenWrapper from 'src/components/ScreenWrapper';
+import WalletHeader from 'src/components/WalletHeader';
 import TickIcon from 'src/assets/images/icon_tick.svg';
 import { hp, wp } from 'src/constants/responsive';
 import Text from 'src/components/KeeperText';
@@ -28,12 +29,13 @@ import { useUTXOSpendability } from 'src/hooks/useUTXOSpendability';
 
 // TODO: add type definitions to all components
 function TransactionsAndUTXOs({ transactions, pullRefresh, onRefresh, wallet }) {
+  const isFocused = useIsFocused();
   const { walletSyncing } = useAppSelector((state) => state.wallet);
   const syncing = walletSyncing && wallet ? !!walletSyncing[wallet.id] : false;
 
   return (
     <>
-      <ActivityIndicatorView visible={syncing} showLoader />
+      <ActivityIndicatorView visible={isFocused && syncing} showLoader />
       <Transactions
         transactions={transactions}
         pullRefresh={pullRefresh}
@@ -61,7 +63,18 @@ function WalletDetails({ route }: ScreenProps) {
     viewTransaction = null,
   } = route.params || {};
   const [syncingCompleted, setSyncingCompleted] = useState(false);
-  const wallet = useWallets({ walletIds: [walletId] })?.wallets[0];
+  const network = useAppSelector((state) => state.settings.bitcoinNetworkType);
+  // With no valid IDs useWallets returns the list, not a selected wallet.
+  const { wallets } = useWallets({ walletIds: [walletId] });
+  const wallet = wallets.find((item) => walletId && item.id === walletId);
+  const readyId =
+    network &&
+    wallet?.networkType === network &&
+    wallet.presentationData &&
+    wallet.specs?.balances &&
+    wallet.specs.transactions
+      ? wallet.id
+      : null;
 
   const { getWalletCardGradient, getWalletTags } = useWalletAsset();
   const { hasDoNotSpendUTXOs } = useUTXOSpendability(wallet ?? null);
@@ -77,11 +90,11 @@ function WalletDetails({ route }: ScreenProps) {
   }, []);
 
   useEffect(() => {
-    if (autoRefresh) pullDownRefresh(autoHardRefresh);
-  }, [autoRefresh]);
+    if (autoRefresh && readyId) pullDownRefresh(autoHardRefresh);
+  }, [autoRefresh, readyId]);
 
   useEffect(() => {
-    if (!syncing && syncingCompleted && transactionToast) {
+    if (readyId && !syncing && syncingCompleted && transactionToast) {
       showToast(
         walletTranslations.transactionToastMessage,
         <TickIcon />,
@@ -90,7 +103,7 @@ function WalletDetails({ route }: ScreenProps) {
       );
       navigation.dispatch(CommonActions.setParams({ transactionToast: false }));
     }
-  }, [syncingCompleted, transactionToast]);
+  }, [readyId, syncingCompleted, transactionToast]);
 
   useEffect(() => {
     if (!syncing) {
@@ -101,7 +114,7 @@ function WalletDetails({ route }: ScreenProps) {
   }, [syncing]);
 
   useEffect(() => {
-    if (viewTransaction) {
+    if (readyId && viewTransaction) {
       const transaction = wallet?.specs?.transactions.find((tx) => tx.txid === viewTransaction);
       if (transaction) {
         navigation.navigate('TransactionDetails', { transaction, wallet });
@@ -110,7 +123,24 @@ function WalletDetails({ route }: ScreenProps) {
         navigation.setParams({ viewTransaction: null });
       }
     }
-  }, [viewTransaction, wallet, navigation]);
+  }, [readyId, viewTransaction, wallet, navigation]);
+
+  if (!readyId) {
+    return (
+      <ScreenWrapper>
+        <WalletHeader title={walletTranslations.walletUnavailable} />
+      </ScreenWrapper>
+    );
+  }
+
+  const receive = () => {
+    const { nextFreeAddressIndex: index, addresses, xpub } = wallet.specs;
+    if (!Number.isInteger(index) || index < 0 || (!addresses?.external?.[index] && !xpub)) {
+      showToast(walletTranslations.walletUnavailable);
+      return;
+    }
+    navigation.dispatch(CommonActions.navigate('Receive', { wallet }));
+  };
 
   const pullDownRefresh = (hardRefresh) => {
     refresh([wallet], { hardRefresh });
@@ -138,9 +168,7 @@ function WalletDetails({ route }: ScreenProps) {
             sendCallback={() =>
               navigation.dispatch(CommonActions.navigate('Send', { sender: wallet }))
             }
-            receiveCallback={() =>
-              navigation.dispatch(CommonActions.navigate('Receive', { wallet }))
-            }
+            receiveCallback={receive}
             buyCallback={() =>
               navigation.dispatch(
                 CommonActions.navigate({ name: 'BuyBitcoin', params: { wallet } })
@@ -150,54 +178,37 @@ function WalletDetails({ route }: ScreenProps) {
         </Box>
       </Box>
       <VStack backgroundColor={`${colorMode}.primaryBackground`} style={styles.walletContainer}>
-        {wallet ? (
-          <Box
-            flex={1}
-            style={styles.transactionsContainer}
-            backgroundColor={`${colorMode}.primaryBackground`}
-          >
-            {wallet?.specs?.transactions?.length ? (
-              <HStack style={styles.transTitleWrapper}>
-                <Text color={`${colorMode}.black`} medium fontSize={wp(14)}>
-                  {common.recentTransactions}
+        <Box
+          flex={1}
+          style={styles.transactionsContainer}
+          backgroundColor={`${colorMode}.primaryBackground`}
+        >
+          {wallet?.specs?.transactions?.length ? (
+            <HStack style={styles.transTitleWrapper}>
+              <Text color={`${colorMode}.black`} medium fontSize={wp(14)}>
+                {common.recentTransactions}
+              </Text>
+              <Pressable
+                style={styles.viewAllBtn}
+                onPress={() =>
+                  navigation.dispatch(
+                    CommonActions.navigate({ name: 'TransactionHistory', params: { wallet } })
+                  )
+                }
+              >
+                <Text color={viewAll_color} medium fontSize={wp(14)}>
+                  {common.viewAll}
                 </Text>
-                <Pressable
-                  style={styles.viewAllBtn}
-                  onPress={() =>
-                    navigation.dispatch(
-                      CommonActions.navigate({ name: 'TransactionHistory', params: { wallet } })
-                    )
-                  }
-                >
-                  <Text color={viewAll_color} medium fontSize={wp(14)}>
-                    {common.viewAll}
-                  </Text>
-                </Pressable>
-              </HStack>
-            ) : null}
-            <TransactionsAndUTXOs
-              transactions={wallet?.specs?.transactions}
-              pullRefresh={pullRefresh}
-              wallet={wallet}
-              onRefresh={() => pullDownRefresh(true)}
-            />
-          </Box>
-        ) : (
-          <Box
-            style={styles.addNewWalletContainer}
-            borderColor={`${colorMode}.separator`}
-            borderTopWidth={1}
-          >
-            <AddWalletIcon />
-            <Text
-              color={`${colorMode}.primaryText`}
-              numberOfLines={2}
-              style={styles.addNewWalletText}
-            >
-              {common.addNewWalletOrImport}
-            </Text>
-          </Box>
-        )}
+              </Pressable>
+            </HStack>
+          ) : null}
+          <TransactionsAndUTXOs
+            transactions={wallet?.specs?.transactions}
+            pullRefresh={pullRefresh}
+            wallet={wallet}
+            onRefresh={() => pullDownRefresh(true)}
+          />
+        </Box>
       </VStack>
       <LearnMoreModal introModal={introModal} setIntroModal={setIntroModal} />
     </Box>
@@ -215,18 +226,6 @@ const styles = StyleSheet.create({
     paddingBottom: 20,
     flex: 1,
     justifyContent: 'space-between',
-  },
-  addNewWalletText: {
-    fontSize: 12,
-    letterSpacing: 0.6,
-    marginVertical: 5,
-    marginHorizontal: 16,
-    opacity: 0.85,
-  },
-  addNewWalletContainer: {
-    justifyContent: 'center',
-    alignItems: 'center',
-    flex: 1,
   },
   transactionsContainer: {
     paddingHorizontal: wp(22),

@@ -820,7 +820,7 @@ function* refreshWalletsWorker({
   originBackupWriteIntent?: BackupWriteIntent;
   payload: {
     wallets: (Wallet | Vault)[];
-    options: { hardRefresh?: boolean; addNotifications?: boolean; dustScan?: boolean; sendAttempt?: string };
+    options: { hardRefresh?: boolean; addNotifications?: boolean; dustScan?: boolean; sendAttempt?: string; vaultBroadcast?: boolean };
     requestId?: string;
   };
 }) {
@@ -940,6 +940,11 @@ function* refreshWalletsWorker({
     if (!ELECTRUM_CLIENT.isClientConnected || !connectionMatchesScope) {
       ElectrumClient.resetCurrentPeerIndex();
       yield call(connectToNodeWorker, {
+        vaultBroadcast:
+          !!options.vaultBroadcast &&
+          !!requestId &&
+          options.sendAttempt === requestId &&
+          wallets[0].entityKind === EntityKind.VAULT,
         originAppId: sourceAppId,
         originBackupAccountSession: requestSession,
         originBackupWriteIntent,
@@ -1290,20 +1295,18 @@ function* refreshWalletsWorker({
     return true;
   } catch (err) {
     if (!isSourceAccountCurrent() || err?.message === WALLET_SYNC_SCOPE_CHANGED) return false;
-    if ([ELECTRUM_NOT_CONNECTED_ERR, ELECTRUM_NOT_CONNECTED_ERR_TOR].includes(err?.message)) {
+    const offline = [ELECTRUM_NOT_CONNECTED_ERR, ELECTRUM_NOT_CONNECTED_ERR_TOR].includes(err?.message);
+    // The owning broadcast screen reports this request's failure after settlement.
+    if (!(options?.vaultBroadcast && requestId && options.sendAttempt === requestId)) {
       yield put(
         setElectrumNotConnectedErr(
-          'Network error: please check your network/ node connection and try again'
+          offline
+            ? 'Network error: please check your network/ node connection and try again'
+            : `Wallet sync failed: ${err.message ? err.message : err.toString()}`
         )
       );
-    } else {
-      yield put(
-        setElectrumNotConnectedErr(
-          `Wallet sync failed: ${err.message ? err.message : err.toString()}`
-        )
-      );
-      captureError(err);
     }
+    if (!offline) captureError(err);
     return false;
   } finally {
     if (lease?.owner) {

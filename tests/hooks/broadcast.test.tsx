@@ -2,6 +2,7 @@ import React from 'react';
 import { act, create, ReactTestRenderer } from 'react-test-renderer';
 import { END, runSaga, stdChannel } from 'redux-saga';
 import { ELECTRUM_CLIENT } from 'src/services/electrum/client';
+import { EntityKind } from 'src/services/wallets/enums';
 import { SEND_PHASE_THREE } from 'src/store/sagaActions/send_and_receive';
 import { sendPhaseThreeWatcher } from 'src/store/sagas/send_and_receive';
 import { useBroadcast } from 'src/screens/SignTransaction/useBroadcast';
@@ -25,7 +26,9 @@ jest.mock('src/services/wallets/operations', () => ({
     return mockTransfer(...args);
   },
 }));
-jest.mock('src/store/sagas/network', () => ({ connectToNodeWorker: () => mockConnect() }));
+jest.mock('src/store/sagas/network', () => ({
+  connectToNodeWorker: (request) => mockConnect(request),
+}));
 jest.mock('src/store/sagas/utxos', () => ({ transactionLabelsWorker: () => mockLabels() }));
 jest.mock('src/storage/realm/dbManager', () => ({}));
 jest.mock('src/utils/utilities', () => ({}));
@@ -69,7 +72,11 @@ function start() {
     if (!submission) throw new Error('Expected a new submission');
     const channel = stdChannel();
     task = runSaga({ getState: () => mockState, dispatch, channel }, sendPhaseThreeWatcher);
-    channel.put({ type: SEND_PHASE_THREE, ...submission, payload: { wallet: { id: 'vault' } } });
+    channel.put({
+      type: SEND_PHASE_THREE,
+      ...submission,
+      payload: { wallet: { id: 'vault', entityKind: EntityKind.VAULT } },
+    });
     channel.put(END);
   });
   return task;
@@ -138,6 +145,7 @@ test('an abandoned claim cannot mark a newer attempt as submitted', () => {
   });
   expect(() => old.onSubmitting()).toThrow('SEND_REFRESH_REQUIRED');
   act(() => old.onSettled());
+  expect(abort).not.toHaveBeenCalled();
   expect(retry.canSubmit()).toBe(true);
   act(() => retry.onSettled());
   expect(screen.locked()).toBe(false);
@@ -178,6 +186,7 @@ test('only the submitted draft can complete while blurred, once, without a retry
   });
   expect(screen.busy).toBe(false);
   focus(true);
+  expect(abort).not.toHaveBeenCalled();
   expect(screen.txid).toBe('ours');
   expect(screen.claim()).toBeNull();
   expect(mockTransfer).toHaveBeenCalledTimes(1);
@@ -221,10 +230,23 @@ test('unconfirmed transfer outcome stays locked across remount', async () => {
   expect(mockTransfer).toHaveBeenCalledTimes(1);
 });
 
+test('an unguarded vault reconnect still reports failures to Home', async () => {
+  ELECTRUM_CLIENT.isClientConnected = false;
+  const channel = stdChannel();
+  const task = runSaga({ getState: () => mockState, dispatch, channel }, sendPhaseThreeWatcher);
+  channel.put({ type: SEND_PHASE_THREE, payload: { wallet: { entityKind: EntityKind.VAULT } } });
+  channel.put(END);
+  await task.toPromise();
+  expect(mockConnect.mock.calls[0][0].vaultBroadcast).toBeFalsy();
+  expect(mockTransfer).not.toHaveBeenCalled();
+});
+
 test('returning offline from reconnect aborts before transfer and permits retry', () => {
   ELECTRUM_CLIENT.isClientConnected = false;
   start();
+  expect(screen.unknown).toBe(false);
   expect(mockConnect).toHaveBeenCalledTimes(1);
+  expect(mockConnect).toHaveBeenCalledWith(expect.objectContaining({ vaultBroadcast: true }));
   expect(mockTransfer).not.toHaveBeenCalled();
   expect(screen.busy).toBe(false);
   expect(screen.locked()).toBe(false);

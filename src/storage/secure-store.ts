@@ -186,6 +186,10 @@ const check = async (target: Target, snapshot: Snapshot, isCurrent: () => boolea
   same(await read(target.service), snapshot.raw) &&
   isCurrent();
 
+// Keep an unacknowledged setup write locked until cold startup, even if
+// a later read reports absence. Only the write's own readback can clear it.
+const reservedWrites = new Map<Target['service'], string>();
+
 const replace = async (
   target: Target,
   prior: Snapshot | undefined,
@@ -214,13 +218,16 @@ const replace = async (
   if (same(before, expected)) return prior;
   if (reserveWrite && (!(await reserveWrite()) || !isCurrent() ||
       !same(await read(target.service), before) || !isCurrent())) return undefined;
+  const setupId = !prior && target.pending?.setupId;
+  if (setupId) reservedWrites.set(target.service, setupId);
+  let acknowledged = false;
   try {
-    await Keychain.setGenericPassword(expected.username, expected.password, {
+    acknowledged = !!(await Keychain.setGenericPassword(expected.username, expected.password, {
       service: target.service,
       accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED,
       keeperPreserveExisting: true,
       ...(storage ? { storage } : {}),
-    });
+    }));
   } catch {
     // Native may commit before rejecting its acknowledgment.
   }
@@ -234,6 +241,7 @@ const replace = async (
       saved = await read(target.service);
     }
   } finally {
+    if (setupId && !acknowledged && saved === false) reservedWrites.delete(target.service);
     if (saved === undefined || !same(saved, before))
       revisions.set(target.service, revisionFor(target.service) + 1);
   }
@@ -298,6 +306,24 @@ export const replaceUnwrittenSetup = async (intent: SetupIntent, replaceIntent: 
   }
 };
 
+// Serialize with native writes that may outlive a cancelled saga. Never
+// infer absence from a different account, a read error or stale setup state.
+export const canRetrySetup = async (intent: TempDetails) => {
+  try {
+    const scope = captureScope();
+    const target = scope.pending;
+    if (!target || !isStagedSetup(intent) || !sameSetupIntent(target.pending, intent) || intent.recoveryMode)
+      return false;
+    const current = () => scope.isCurrent() && reservedWrites.get(target.service) !== intent.setupId &&
+      reduxStore.getState().account.tempDetails?.unwritten === intent.unwritten &&
+      readPersistedSetupIntent(intent);
+    return await runCredentialWork(async () =>
+      current() && (await read(target.service)) === false && current());
+  } catch {
+    return false;
+  }
+};
+
 export const createCredential = async (
   pin: string, key: string, identifier: string, reserveSetupWrite?: () => Promise<boolean>
 ) => {
@@ -324,9 +350,12 @@ export const createCredential = async (
       return isDurable();
     } : undefined;
     return await runCredentialWork(async () => {
-      if (!isDurable()) return false;
+      if (!isDurable() || reservedWrites.get(service) === intent.setupId) return false;
       // A retry uses the same staged service and never overwrites a committed record.
-      if (await read(service)) return false;
+      if ((await read(service)) !== false) {
+        reservedWrites.set(service, intent.setupId);
+        return false;
+      }
       if (await pinAlreadyUsed(scope, pin, isCurrent, scope.pending)) return duplicatePin;
       if (!isCurrent()) return false;
       const candidate = await newCredential(pin, key, isCurrent);

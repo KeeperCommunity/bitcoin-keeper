@@ -61,6 +61,17 @@ let mockPersistedAccount: string | undefined;
 let mockStoreListeners: Set<() => void>;
 let records: Map<string | undefined, NativeRecord>;
 
+// Run the same OpenSSL KDF without a mobile runtime. Copy Node's Buffer
+// into the Jest realm to match the native module's Uint8Array result.
+jest.mock('react-native-quick-crypto', () => ({
+  scrypt(pin: Uint8Array, salt: Uint8Array, length: number, options: import('crypto').ScryptOptions,
+    done: (error: Error | null, bytes?: Uint8Array) => void) {
+    const { scrypt } = require('node:crypto') as typeof import('crypto');
+    scrypt(pin, salt, length, options, (error, bytes) =>
+      error ? done(error) : done(null, new Uint8Array(bytes))
+    );
+  },
+}));
 jest.mock('react-native-keychain', () => ({
   ACCESSIBLE: { WHEN_UNLOCKED: 'WhenUnlocked' },
   STORAGE_TYPE: { AES_CBC: 'KeystoreAESCBC', AES_GCM_NO_AUTH: 'KeystoreAESGCM_NoAuth' },
