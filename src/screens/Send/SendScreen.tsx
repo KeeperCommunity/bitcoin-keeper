@@ -47,7 +47,6 @@ import ToastErrorIcon from 'src/assets/images/toast_error.svg';
 import { checkedAddress } from 'src/screens/Recieve/checkedAddress';
 import { UTXO } from 'src/services/wallets/interfaces';
 import Buttons from 'src/components/Buttons';
-import LoginMethod from 'src/models/enums/LoginMethod';
 import useIsSmallDevices from 'src/hooks/useSmallDevices';
 import useSignerMap from 'src/hooks/useSignerMap';
 import useSigners from 'src/hooks/useSigners';
@@ -210,9 +209,6 @@ function SendContent({
   const [selectedWallet, setSelectedWallet] = useState<Wallet | Vault>(null);
   const [showHealthCheckModal, setShowHealthCheckModal] = useState(false);
   const network = WalletUtilities.getNetworkByType(sender.networkType);
-  const { satsEnabled }: { loginMethod: LoginMethod; satsEnabled: boolean } = useAppSelector(
-    (state) => state.settings
-  );
   const isSmallDevice = useIsSmallDevices();
   const { signerMap } = useSignerMap();
   const { signers: vaultKeys } = selectedWallet || { signers: [] };
@@ -330,7 +326,12 @@ function SendContent({
     setSelectedWallet(activeSelection.current);
   };
 
-  const navigateToNext = (current: Sender, address: string, amount?: string, recipient?: Sender) => {
+  const navigateToNext = (
+    current: Sender,
+    address: string,
+    amountSats?: number,
+    recipient?: Sender
+  ) => {
     if (!entry.ownsAttempt()) {
       showToast(errorTranslation.sendSyncRetry, <ToastErrorIcon />);
       return;
@@ -345,14 +346,15 @@ function SendContent({
       return;
     }
 
-    internalRecipients[currentRecipientIdx - 1] = recipient;
+    const nextInternalRecipients = [...internalRecipients];
+    nextInternalRecipients[currentRecipientIdx - 1] = recipient;
 
     navigation.dispatch(
       StackActions.push('AddSendAmount', {
         sender: current,
-        internalRecipients,
+        internalRecipients: nextInternalRecipients,
         address,
-        amount,
+        amountSats,
         note,
         selectedUTXOs,
         totalUtxosAmount,
@@ -418,39 +420,30 @@ function SendContent({
     }
   };
 
-  const onQrScan = async (qrData) => {
-    try {
-      const { address } = WalletUtilities.addressDiff(qrData, network);
-      if (address) {
-        setPaymentInfo(qrData);
-      } else {
-        setPaymentInfo('');
-        showToast(errorTranslation.invalidBitCoinAddress, <ToastErrorIcon />);
-      }
-      navigation.goBack();
-    } catch (error) {
-      showToast(errorTranslation.invalidBitCoinAddress, <ToastErrorIcon />);
-      showToast(error.message, <ToastErrorIcon />);
-    }
+  const parseRecipient = (text: string) => {
+    // Allow whitespace around pasted addresses, but never trim an amount field.
+    const value = typeof text === 'string' ? text : '';
+    const input = value.includes('?') ? value.trimStart() : value.trim();
+    return WalletUtilities.addressDiff(input, network);
+  };
+
+  const onQrScan = (qrData: string) => {
+    const { address } = parseRecipient(qrData);
+    setPaymentInfo(address ? qrData : '');
+    if (!address) showToast(errorTranslation.invalidBitCoinAddress, <ToastErrorIcon />);
+    navigation.goBack();
   };
 
   const validateAddress = (info: string, current: Sender) => {
-    info = info.trim();
-    let { type: paymentInfoKind, address, amount } = WalletUtilities.addressDiff(info, network);
-    amount = satsEnabled ? Math.trunc(amount * 1e8) : amount;
-
-    switch (paymentInfoKind) {
-      case PaymentInfoKind.ADDRESS:
-        navigateToNext(current, address, amount ? amount.toString() : null, null);
-        break;
-      case PaymentInfoKind.PAYMENT_URI:
-        navigateToNext(current, address, amount ? amount.toString() : null, null);
-        break;
-      default:
-        Keyboard.dismiss();
-        showToast(errorTranslation.invalidBitCoinAddress, <ToastErrorIcon />);
+    const { type, address, amountSats } = parseRecipient(info);
+    if (type === PaymentInfoKind.ADDRESS || type === PaymentInfoKind.PAYMENT_URI) {
+      navigateToNext(current, address, amountSats, null);
+    } else {
+      Keyboard.dismiss();
+      showToast(errorTranslation.invalidBitCoinAddress, <ToastErrorIcon />);
     }
   };
+
   const handleProceed = (skipHealthCheck = false) => {
     if (!entry.ownsAttempt()) {
       showToast(errorTranslation.sendSyncRetry, <ToastErrorIcon />);

@@ -8,7 +8,6 @@ import { PsbtInput } from 'bip174/src/lib/interfaces';
 import { CryptoAccount, CryptoHDKey } from 'src/services/qr/bc-ur-registry';
 import ECPairFactory, { ECPairInterface } from 'ecpair';
 
-import bip21 from 'bip21';
 import bs58check from 'bs58check';
 import { isTestnet } from 'src/constants/Bitcoin';
 import config from 'src/utils/service-utilities/config';
@@ -32,6 +31,7 @@ import { OutputUTXOs } from '../interfaces';
 import ecc from './taproot-utils/noble_ecc';
 import { generateBitcoinScript } from './miniscript/miniscript';
 import { store } from 'src/store/store';
+import { decodePaymentURI, generatePaymentURI } from './paymentURI';
 
 bitcoinJS.initEccLib(ecc);
 const bip32 = BIP32Factory(ecc);
@@ -899,44 +899,28 @@ export default class WalletUtilities {
     throw new Error(`Could not find multisig for: ${address}`);
   };
 
-  static generatePaymentURI = (
-    address: string,
-    options?: { amount: number; label?: string; message?: string }
-  ): { paymentURI: string } => {
-    if (options) {
-      return {
-        paymentURI: bip21.encode(address, options),
-      };
-    }
-    return {
-      paymentURI: bip21.encode(address),
-    };
-  };
+  static generatePaymentURI = generatePaymentURI;
 
-  static decodePaymentURI = (
-    paymentURI: string
-  ): {
-    address: string;
-    options: {
-      amount?: number;
-      label?: string;
-      message?: string;
-    };
-  } => bip21.decode(paymentURI);
+  static decodePaymentURI = decodePaymentURI;
 
-  static isPaymentURI = (paymentURI: string): boolean => paymentURI.slice(0, 8) === 'bitcoin:';
+  static isPaymentURI = (paymentURI: string): boolean => /^bitcoin:/i.test(paymentURI);
 
   static addressDiff = (scannedStr: string, network: bitcoinJS.Network) => {
-    scannedStr = scannedStr.replace('BITCOIN', 'bitcoin');
     if (WalletUtilities.isPaymentURI(scannedStr)) {
-      const { address, options } = WalletUtilities.decodePaymentURI(scannedStr);
-      if (WalletUtilities.isValidAddress(address, network)) {
-        return {
-          type: PaymentInfoKind.PAYMENT_URI,
-          address,
-          amount: options.amount,
-          message: options.message,
-        };
+      try {
+        const { address, options, amountSats } = WalletUtilities.decodePaymentURI(scannedStr);
+        if (WalletUtilities.isValidAddress(address, network)) {
+          return {
+            type: PaymentInfoKind.PAYMENT_URI,
+            address,
+            amount: options.amount,
+            amountSats,
+            label: options.label,
+            message: options.message,
+          };
+        }
+      } catch {
+        return { type: null };
       }
     } else if (WalletUtilities.isValidAddress(scannedStr, network)) {
       return {

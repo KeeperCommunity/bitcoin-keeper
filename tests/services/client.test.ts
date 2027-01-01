@@ -158,9 +158,22 @@ describe('ElectrumClient', () => {
   });
 
   describe('Transaction Tests', () => {
-    it('should estimate fee', async () => {
-      const fee = await ElectrumClient.estimateFee(1);
-      assert.strictEqual(fee, 2);
+    it.each([
+      [1e-8, 0],
+      [0.00001535, 1],
+      [0.000015359, 1], // 1535.9 sats/kB must not round up to the tie.
+      [0.00001536, 2],
+      [0.00001537, 2],
+      [0.00002, 2],
+      [0.0001, 10],
+    ])('rounds %s BTC/kB to %i sats/byte', async (feePerKB, expected) => {
+      mockClients[0].blockchainEstimatefee.mockResolvedValueOnce(feePerKB);
+      assert.strictEqual(await ElectrumClient.estimateFee(1), expected);
+    });
+
+    it('falls back to 1 sat/byte when Electrum returns -1', async () => {
+      mockClients[0].blockchainEstimatefee.mockResolvedValueOnce(-1);
+      assert.strictEqual(await ElectrumClient.estimateFee(1), 1);
     });
 
     it('should fetch transactions by ID', async () => {

@@ -3,6 +3,7 @@ import { Box } from '@gluestack-ui/themed-native-base';
 import Text from 'src/components/KeeperText';
 import React from 'react';
 import Colors from 'src/theme/Colors';
+import { satsToBtcText } from 'src/utils/bitcoinAmount';
 import CurrencyKind from '../models/enums/CurrencyKind';
 import FiatCurrencies from './FiatCurrencies';
 import { store } from 'src/store/store';
@@ -17,24 +18,17 @@ export const BtcToSats = (amountInBtc: number) => {
 };
 
 export const SatsToBtc = (amountInSats: number) => {
-  if (amountInSats !== 0) {
-    if (amountInSats > 99) {
-      return amountInSats / SATOSHIS_IN_BTC;
-    }
-    return (amountInSats / SATOSHIS_IN_BTC).toFixed(6);
-  }
-  return amountInSats;
+  if (amountInSats === 0) return 0;
+  if (!Number.isSafeInteger(amountInSats)) return '—';
+
+  const text = satsToBtcText(amountInSats);
+  // Keep the numeric result for larger balances when it preserves the exact display.
+  const btc = Number(text);
+  return amountInSats > 99 && btc.toString() === text ? btc : text;
 };
 
-export const getAmount = (amountInSats: number, satsEnabled = false) => {
-  if (satsEnabled === false && amountInSats !== 0) {
-    if (amountInSats > 99) {
-      return amountInSats / SATOSHIS_IN_BTC;
-    }
-    return (amountInSats / SATOSHIS_IN_BTC).toFixed(6);
-  }
-  return numberWithCommas(amountInSats);
-};
+export const getAmount = (amountInSats: number, satsEnabled = false) =>
+  satsEnabled ? numberWithCommas(amountInSats) : SatsToBtc(amountInSats);
 
 const numberWithCommas = (x) => (x ? x.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',') : 0);
 

@@ -1,4 +1,4 @@
-import React, { useContext, useEffect } from 'react';
+import React, { useContext } from 'react';
 import { Box, Pressable, useColorMode } from '@gluestack-ui/themed-native-base';
 import { StyleSheet } from 'react-native';
 import Text from 'src/components/KeeperText';
@@ -9,128 +9,36 @@ import EquivalentGreen from 'src/assets/images/equivalent-green.svg';
 import EquivalentGrey from 'src/assets/images/equivalent-grey.svg';
 import SwitchArrowsWhite from 'src/assets/images/switch-arrows-white.svg';
 import SwitchArrowGreen from 'src/assets/images/switch-arrows-green.svg';
-import useBalance from 'src/hooks/useBalance';
 import { LocalizationContext } from 'src/context/Localization/LocContext';
 import { setCurrencyKind } from 'src/store/reducers/settings';
 import { useDispatch } from 'react-redux';
 
 const AmountDetailsInput = ({
   amount,
-  currentAmount,
-  setCurrentAmount,
   equivalentAmount,
-  setEquivalentAmount,
   satsEnabled,
   handleSendMax = null,
-  specificBitcoinAmount = null,
   currencyCode,
   localCurrencyKind,
   setLocalCurrencyKind,
 }) => {
   const { colorMode } = useColorMode();
-  const { getCustomConvertedBalance } = useBalance();
   const isDarkMode = colorMode === 'dark';
   const { translations } = useContext(LocalizationContext);
   const { common } = translations;
   const dispatch = useDispatch();
 
-  const convertAmount = (value, fromKind, toKind) => {
-    return getCustomConvertedBalance(value, fromKind, toKind);
-  };
-
-  useEffect(() => {
-    setCurrentAmount(amount);
-  }, [amount]);
-
-  useEffect(() => {
-    if (!currentAmount || currentAmount === '0') {
-      setEquivalentAmount('0');
-      return;
-    }
-
-    const newKind =
-      localCurrencyKind === CurrencyKind.FIAT ? CurrencyKind.BITCOIN : CurrencyKind.FIAT;
-    const convertedEquivalent = convertAmount(currentAmount, localCurrencyKind, newKind);
-    setEquivalentAmount(convertedEquivalent);
-  }, [currentAmount, localCurrencyKind, satsEnabled]);
-
-  const getDisplayAmount = () => {
-    if (!currentAmount || currentAmount === '0') return '0';
-    if (currentAmount === '.') return '0.';
-
-    try {
-      const currentAmountStr = (
-        specificBitcoinAmount && localCurrencyKind === CurrencyKind.BITCOIN
-          ? specificBitcoinAmount
-          : currentAmount
-      ).toString();
-      const maxDigits = 10;
-
-      if (currentAmountStr.endsWith('.')) {
-        return localCurrencyKind === CurrencyKind.FIAT
-          ? numberWithCommas(currentAmountStr.slice(0, -1)) + '.'
-          : currentAmountStr;
-      }
-
-      const [wholePart, decimalPart] = currentAmountStr.split('.');
-
-      const formattedWholePart =
-        localCurrencyKind === CurrencyKind.FIAT
-          ? numberWithCommas(wholePart)
-          : satsEnabled
-          ? numberWithCommas(wholePart)
-          : wholePart;
-
-      let formattedAmount = decimalPart
-        ? `${formattedWholePart}.${decimalPart}`
-        : formattedWholePart;
-
-      if (formattedAmount.replace(/[,\.]/g, '').length > maxDigits) {
-        formattedAmount = formattedAmount.slice(0, maxDigits) + '...';
-      }
-
-      return formattedAmount;
-    } catch (error) {
-      console.log('Display formatting error:', error);
-      return '0';
-    }
-  };
-
-  const getEquivalentAmount = () => {
-    if (!equivalentAmount || equivalentAmount === '0') return '0';
-
-    try {
-      let equivalent = parseFloat(equivalentAmount);
-      if (localCurrencyKind === CurrencyKind.FIAT) {
-        if (specificBitcoinAmount) {
-          equivalent = specificBitcoinAmount;
-        }
-        if (satsEnabled) {
-          return numberWithCommas(equivalent.toString());
-        }
-        return equivalent.toString();
-      } else {
-        return numberWithCommas(equivalent.toFixed(2));
-      }
-    } catch (error) {
-      console.log('Equivalent amount error:', error);
-      return '0';
-    }
+  const fiat = localCurrencyKind === CurrencyKind.FIAT;
+  const bitcoinUnit = satsEnabled ? 'SATS' : 'BTC';
+  const format = (text: string, isFiat: boolean) => {
+    if (text == null) return '—';
+    return isFiat || satsEnabled ? numberWithCommas(text) : text;
   };
 
   const handleSwitch = () => {
-    const newCurrencyKind =
-      localCurrencyKind === CurrencyKind.FIAT ? CurrencyKind.BITCOIN : CurrencyKind.FIAT;
-    setLocalCurrencyKind(newCurrencyKind);
-    if (!currentAmount || currentAmount === '0') {
-      dispatch(setCurrencyKind(newCurrencyKind));
-      return;
-    }
-
-    const newEquivalentAmount = convertAmount(currentAmount, localCurrencyKind, newCurrencyKind);
-    setEquivalentAmount(currentAmount);
-    setCurrentAmount(newEquivalentAmount);
-    dispatch(setCurrencyKind(newCurrencyKind));
+    const next = fiat ? CurrencyKind.BITCOIN : CurrencyKind.FIAT;
+    setLocalCurrencyKind(next);
+    dispatch(setCurrencyKind(next));
   };
 
   return (
@@ -138,29 +46,26 @@ const AmountDetailsInput = ({
       <Box style={styles.amountDetailsContainer}>
         <Box style={styles.amountDetailsWrapper}>
           <Box style={styles.amtDetailsTitleWrapper}>
-            <Text style={styles.amountText} color={`${colorMode}.black`}>
-              {getDisplayAmount()}
+            <Text
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              style={[styles.amountText, styles.value]}
+              color={`${colorMode}.black`}
+            >
+              {format(amount, fiat)}
             </Text>
             <Text style={styles.amountText} color={`${colorMode}.greenText`}>
-              {localCurrencyKind === CurrencyKind.FIAT
-                ? currencyCode
-                : satsEnabled
-                ? 'SATS'
-                : 'BTC'}
+              {fiat ? currencyCode : bitcoinUnit}
             </Text>
           </Box>
 
           <Box style={styles.equivalentAmtDetailsTitleWrapper}>
             {isDarkMode ? <EquivalentGrey /> : <EquivalentGreen />}
             <Text style={styles.equivalentAmountText} color={`${colorMode}.greenishGreyText`}>
-              {localCurrencyKind === CurrencyKind.FIAT
-                ? satsEnabled
-                  ? 'SATS'
-                  : 'BTC'
-                : currencyCode}
+              {fiat ? bitcoinUnit : currencyCode}
             </Text>
             <Text style={styles.equivalentAmountText} color={`${colorMode}.greenishGreyText`}>
-              {getEquivalentAmount()}
+              {format(equivalentAmount, !fiat)}
             </Text>
           </Box>
           {handleSendMax && (
@@ -181,7 +86,11 @@ const AmountDetailsInput = ({
           )}
         </Box>
       </Box>
-      <Pressable style={styles.switchButtonWrapper} onPress={handleSwitch}>
+      <Pressable
+        testID="switch_amount_unit"
+        style={styles.switchButtonWrapper}
+        onPress={handleSwitch}
+      >
         <Box
           style={styles.switchButton}
           backgroundColor={`${colorMode}.textInputBackground`}
@@ -222,6 +131,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     marginTop: hp(10),
     gap: 5,
+  },
+  value: {
+    flexShrink: 1,
+    maxWidth: '62%',
   },
   amountText: {
     textAlign: 'center',

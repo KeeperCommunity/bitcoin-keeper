@@ -17,7 +17,7 @@ import WalletHeader from 'src/components/WalletHeader';
 import { LocalizationContext } from 'src/context/Localization/LocContext';
 import useIsSmallDevices from 'src/hooks/useSmallDevices';
 import useToastMessage, { IToastCategory } from 'src/hooks/useToastMessage';
-import { Vault } from 'src/services/wallets/interfaces/vault';
+import { MiniscriptTxSelectedSatisfier, Vault } from 'src/services/wallets/interfaces/vault';
 import { Wallet } from 'src/services/wallets/interfaces/wallet';
 import WalletSmallIcon from 'src/assets/images/daily-wallet-small.svg';
 import CollaborativeSmallIcon from 'src/assets/images/collaborative-icon-small.svg';
@@ -86,7 +86,10 @@ export const SendTip = () => {
   const [currentBlockHeight, setCurrentBlockHeight] = useState<number | null>(null);
   const [currentMedianTimePast, setCurrentMedianTimePast] = useState<number | null>(null);
   const miniscriptPathSelectorRef = useRef<MiniscriptPathSelectorRef>(null);
-  const miniscriptSelectedSatisfierRef = useRef(null);
+  const [selector, setSelector] = useState<{ id: number; prepare?: typeof executeSendPhaseOne }>({
+    id: 0,
+  });
+  const activeSelector = useRef(selector);
   const { wallets } = useWallets({});
   const { allVaults } = useVault({ includeArchived: false, getHiddenWallets: false });
   const { getUsdInSats } = useBalance();
@@ -99,7 +102,7 @@ export const SendTip = () => {
     );
   }, [selectedWallet]);
 
-  const numericAmountToSend = Number(amountToSend) || 0;
+  const tipSats = getUsdInSats(amountToSend);
 
   const allWallets = useMemo(() => [...wallets, ...allVaults], [wallets, allVaults]);
 
@@ -214,7 +217,33 @@ export const SendTip = () => {
     }
   };
 
+  // A selector may open a modal and resolve before it delivers a path. Retire its
+  // callbacks and modal state together, even if React hasn't rendered the retry yet.
+  const finishSelection = () => {
+    const { id, prepare } = activeSelector.current;
+    if (id !== selector.id) return undefined;
+    activeSelector.current = { id: id + 1 };
+    setSelector(activeSelector.current);
+    return prepare;
+  };
+
+  const cancelSelection = () => {
+    if (activeSelector.current.prepare) finishSelection();
+  };
+
+  const selectionError = (error: string) => {
+    if (activeSelector.current.id !== selector.id) return;
+    cancelSelection();
+    showToast(error, <ToastErrorIcon />);
+  };
+
+  const changeAmount = (value: string | number) => {
+    cancelSelection();
+    setAmountToSend(value);
+  };
+
   const navigateToSelectWallet = () => {
+    cancelSelection();
     navigation.dispatch(
       CommonActions.navigate('SelectWallet', {
         sender: selectedWallet || {},
@@ -228,47 +257,37 @@ export const SendTip = () => {
   const handleSelectWallet = (wallet) => {
     if (wallet) {
       setSelectedWallet(wallet);
-      miniscriptSelectedSatisfierRef.current = null;
+      finishSelection();
     }
   };
 
-  const navigateToNext = () => {
+  const navigateToNext = (miniscriptSelectedSatisfier: MiniscriptTxSelectedSatisfier) => {
     if (selectedWallet) {
       navigation.dispatch(
         CommonActions.navigate('SendConfirmation', {
           sender: selectedWallet,
           internalRecipients: [null],
           addresses: [tipAddress],
-          amounts: [Math.round(getUsdInSats(numericAmountToSend))],
+          amounts: [tipSats],
           note: settings.tipToDeveloper,
           selectedUTXOs: [],
           parentScreen: undefined,
           date: new Date(),
           transactionPriority: 'low',
           customFeePerByte: 0,
-          miniscriptSelectedSatisfier: miniscriptSelectedSatisfierRef.current,
-          tipMessage: `${msg} \nAmount tipped: ${Math.round(
-            getUsdInSats(numericAmountToSend)
-          )} sats`,
+          miniscriptSelectedSatisfier,
+          tipMessage: `${msg} \nAmount tipped: ${tipSats} sats`,
         })
       );
     }
   };
 
-  const executeSendPhaseOne = (miniscriptSelectedSatisfier = null) => {
+  const executeSendPhaseOne = (
+    miniscriptSelectedSatisfier: MiniscriptTxSelectedSatisfier = null
+  ) => {
     if (!refresh.check() || refresh.submitting()) return;
-    miniscriptSelectedSatisfierRef.current = miniscriptSelectedSatisfier;
     dispatch(sendPhaseOneReset());
-    if (!amountToSend) {
-      showToast(errorText.enterValidAmount);
-      return;
-    }
-    const recipients = [];
-    recipients.push({
-      address: tipAddress,
-      amount: Math.round(getUsdInSats(numericAmountToSend)),
-      name: '',
-    });
+    const recipients = [{ address: tipAddress, amount: tipSats, name: '' }];
 
     refresh.prepare(
       sendPhaseOne({
@@ -277,37 +296,35 @@ export const SendTip = () => {
         selectedUTXOs: [],
         miniscriptSelectedSatisfier,
       }),
-      navigateToNext
+      () => navigateToNext(miniscriptSelectedSatisfier)
     );
   };
 
-  const continueToSend = () => {
-    if (walletBalance < Math.round(getUsdInSats(numericAmountToSend))) {
+  const continueToSend = async () => {
+    if (activeSelector.current.id !== selector.id || activeSelector.current.prepare) return;
+    if (!selectedWallet || !tipSats) {
+      showToast(errorText.enterValidAmount);
+      return;
+    }
+    if (walletBalance < tipSats) {
       showToast(errorText.insufficientBalance);
       return;
     }
-    if (selectedWallet.type == VaultType.MINISCRIPT) miniscriptSend();
-    else executeSendPhaseOne();
-  };
-
-  const miniscriptSend = async () => {
+    if (selectedWallet.type !== VaultType.MINISCRIPT) {
+      executeSendPhaseOne();
+      return;
+    }
     if (timeUntilTimeLockExpires) {
       setShowTimeLockModal(true);
       return;
     }
-    if (selectedWallet.type === VaultType.MINISCRIPT) {
-      try {
-        await selectVaultSpendingPaths();
-      } catch (err) {
-        showToast(typeof err === 'string' ? err : err?.message, <ToastErrorIcon />);
-        return null;
-      }
-    }
-  };
-
-  const selectVaultSpendingPaths = async () => {
-    if (miniscriptPathSelectorRef.current) {
+    if (!miniscriptPathSelectorRef.current) return;
+    activeSelector.current = { id: selector.id, prepare: executeSendPhaseOne };
+    setSelector(activeSelector.current);
+    try {
       await miniscriptPathSelectorRef.current.selectVaultSpendingPaths();
+    } catch (err) {
+      selectionError(typeof err === 'string' ? err : err?.message);
     }
   };
 
@@ -419,7 +436,7 @@ export const SendTip = () => {
                       {PRESET.map((item) => (
                         <OptionItem
                           colorMode={colorMode}
-                          onPress={(amount) => setAmountToSend(amount)}
+                          onPress={changeAmount}
                           dollars={item.dollars}
                           key={item.id}
                         />
@@ -435,10 +452,7 @@ export const SendTip = () => {
                         inpuBorderColor={`${colorMode}.dullGreyBorder`}
                         height={hp(50)}
                         value={amountToSend ? amountToSend.toString() : ''}
-                        onChangeText={(text) => {
-                          const numericValue = text.replace(/[^0-9/.]/g, '');
-                          setAmountToSend(numericValue);
-                        }}
+                        onChangeText={changeAmount}
                         paddingLeft={5}
                         keyboardType="numeric"
                       />
@@ -453,7 +467,10 @@ export const SendTip = () => {
                       inpuBorderColor={`${colorMode}.dullGreyBorder`}
                       height={hp(90)}
                       value={msg}
-                      onChangeText={setMsg}
+                      onChangeText={(message) => {
+                        cancelSelection();
+                        setMsg(message);
+                      }}
                       paddingLeft={5}
                       multiline={true}
                       style={{ verticalAlign: 'top' }}
@@ -470,7 +487,7 @@ export const SendTip = () => {
         <Buttons
           primaryCallback={continueToSend}
           primaryText={common.proceed}
-          primaryDisable={!selectedWallet || !amountToSend}
+          primaryDisable={!selectedWallet || !tipSats || !!selector.prepare}
           fullWidth
         />
       </Box>
@@ -489,11 +506,12 @@ export const SendTip = () => {
       />
       {selectedWallet?.type == VaultType.MINISCRIPT && (
         <MiniscriptPathSelector
+          key={selector.id}
           ref={miniscriptPathSelectorRef}
           vault={selectedWallet}
-          onPathSelected={executeSendPhaseOne}
-          onError={(err) => showToast(err, <ToastErrorIcon />)}
-          onCancel={() => {}}
+          onPathSelected={(satisfier) => finishSelection()?.(satisfier)}
+          onError={selectionError}
+          onCancel={cancelSelection}
         />
       )}
       <ActivityIndicatorView visible={conciergeLoading} />
@@ -585,6 +603,7 @@ const styles = StyleSheet.create({
 const OptionItem = ({ onPress, dollars, colorMode }) => {
   const isDarkMode = colorMode === 'dark';
   const { getUsdInSats } = useBalance();
+  const sats = getUsdInSats(dollars);
   const minWidth = windowWidth / 4;
   return (
     <TouchableOpacity onPress={() => onPress(dollars)}>
@@ -603,7 +622,7 @@ const OptionItem = ({ onPress, dollars, colorMode }) => {
             <EquivalentGreen height={10} width={10} />
           )}
           <Text color={Colors.secondaryLightGrey} fontSize={wp(11)} medium>
-            {formatSatsCompact(getUsdInSats(dollars)) + ' sats'}
+            {sats ? formatSatsCompact(sats) + ' sats' : '—'}
           </Text>
         </Box>
       </Box>
