@@ -5,6 +5,7 @@ import { acquireWalletRefresh } from 'src/store/sagas/walletRefreshCoordinator';
 import useCoinSelection, { coinOwner, outpoint } from 'src/screens/UTXOManagement/useCoinSelection';
 import en from 'src/context/Localization/language/en.json';
 
+const mockNavigate = jest.fn();
 const mockToast = jest.fn();
 const mockDispatch = jest.fn();
 let mockState, mockSession, mockWallet, mockFocused;
@@ -16,7 +17,9 @@ jest.mock('src/context/Localization/LocContext', () => ({
 }));
 jest.mock('@react-navigation/native', () => ({
   useIsFocused: () => mockFocused,
-  useNavigation: () => ({ isFocused: () => mockFocused }),
+  useNavigation: () => ({ isFocused: () => mockFocused, dispatch: mockNavigate }),
+  CommonActions: { navigate: (name, params) => ({ name, params }) },
+  StackActions: { push: (name, params) => ({ name, params }) },
 }));
 jest.mock('src/services/backup/transport', () => ({
   currentBackupAccountSession: () => mockSession,
@@ -37,12 +40,14 @@ jest.mock('src/store/reducers/wallets', () => ({
 jest.doMock('react-redux', () => ({ useDispatch: () => mockDispatch }));
 jest.doMock('@gluestack-ui/themed-native-base', () => ({
   Box: 'Box',
+  Pressable: 'Pressable',
   useColorMode: () => ({ colorMode: 'light' }),
 }));
 jest.doMock('src/constants/responsive', () => ({ hp: Number, wp: Number }));
 jest.doMock('src/constants/Bitcoin', () => ({ SATOSHIS_IN_BTC: 100000000 }));
 jest.doMock('src/hooks/useBalance', () => () => ({}));
-jest.doMock('src/hooks/useExchangeRates', () => () => ({}));
+jest.doMock('src/hooks/useExchangeRates', () => () => ({ USD: { last: mockState.rate } }));
+jest.doMock('src/store/reducers/settings', () => ({ setCurrencyKind: (kind) => ({ kind }) }));
 jest.doMock('src/store/hooks/state-selectors/useCurrencyCode', () => () => 'USD');
 for (const name of [
   'KeeperText',
@@ -55,11 +60,15 @@ for (const name of [
 ]) {
   jest.doMock(`../../src/components/${name}`, () => name);
 }
-for (const name of ['AmountDetailsInput', 'CustomPriorityModal', 'PriorityModal']) {
+for (const name of ['CustomPriorityModal', 'PriorityModal']) {
   jest.doMock(`../../src/screens/Send/${name}`, () => name);
 }
 jest.doMock('src/screens/Home/components/CurrencyInfo', () => 'CurrencyInfo');
 for (const icon of [
+  'equivalent-green',
+  'equivalent-grey',
+  'switch-arrows-white',
+  'switch-arrows-green',
   'delete',
   'deleteLight',
   'collaborative_vault_white',
@@ -74,6 +83,7 @@ for (const icon of [
 ]) {
   jest.doMock(`../../src/assets/images/${icon}.svg`, () => 'Icon');
 }
+const Details = require('src/screens/Send/AmountDetailsInput').default;
 const Amount = require('src/screens/Send/AddSendAmount').default;
 const operations = require('src/services/wallets/operations').default;
 const selector = jest.spyOn(
@@ -98,6 +108,7 @@ beforeEach(() => {
   mockFocused = true;
   mockSession = 1;
   mockState = {
+    rate: 61700,
     storage: { appId: 'a' },
     settings: { currencyKind: 'BITCOIN', satsEnabled: true, bitcoinNetworkType: 'TESTNET' },
     network: { averageTxFees: { TESTNET: { low: { feePerByte: 1 } } } },
@@ -139,7 +150,7 @@ test('preserves ordinary, explicit, donation and mixed economic input fees', () 
   expect(operations.calculateSendMaxFee(mixed, [target], 1)).toEqual({ fee: 214 });
 });
 
-function show(selectedUTXOs = [], recipients = []) {
+function show(selectedUTXOs = [], recipients = [], params = {}) {
   const screen = (
     <Amount
       route={{
@@ -150,6 +161,7 @@ function show(selectedUTXOs = [], recipients = []) {
           isSendMax: true,
           selectedUTXOs,
           recipients,
+          ...params,
         },
       }}
     />
@@ -167,7 +179,7 @@ function sync(...args: Parameters<typeof show>) {
   show(...args);
 }
 const button = () => tree.root.findByType('Buttons' as any).props;
-const amount = () => tree.root.findByType('AmountDetailsInput' as any).props;
+const amount = () => tree.root.findByType(Details).props;
 const sends = () => mockDispatch.mock.calls.filter(([action]) => action.type === 'SEND_PHASE_ONE');
 
 test('a live rate change invalidates the old Max and permits a fresh calculation', () => {
@@ -206,7 +218,8 @@ test('missing rate cannot use a previous fee or enable Send', () => {
   mockState.network.averageTxFees = {};
   show();
   expect(button().primaryDisable).toBe(true);
-  expect(amount().specificBitcoinAmount).toBeNull();
+  expect(amount().amount).toBe('0');
+  expect(amount().equivalentAmount).toBe('0');
   act(() => button().primaryCallback());
   expect(sends()).toHaveLength(0);
 });
@@ -261,4 +274,157 @@ test('Use Coin approval survives an unaffordable fee and still applies only to t
   expect(sends()[0][0].payload.selectedUTXOs).toBe(selection);
   expect(sends()[0][0].payload.recipients[0].amount).toBe(4886);
   act(() => list.unmount());
+});
+
+describe('integer amount through preparation and confirmation', () => {
+  const keypad = () => tree.root.findByType('AppNumPad/KeyPadView' as any).props;
+  const enter = (text: string) => {
+    for (const key of text) act(() => keypad().onPressNumber(key));
+  };
+  const toggle = () =>
+    act(() => tree.root.findByProps({ testID: 'switch_amount_unit' }).props.onPress());
+  const submit = (amounts: number[]) => {
+    expect(button().primaryDisable).toBe(false);
+    act(() => button().primaryCallback());
+    const [[action]] = sends();
+    expect(action.payload.recipients.map((r) => r.amount)).toEqual(amounts);
+    act(() => action.onPrepared(true));
+    expect(mockNavigate.mock.lastCall[0]).toMatchObject({
+      name: 'SendConfirmation',
+      params: { amounts },
+    });
+  };
+
+  beforeEach(() => {
+    mockWallet = wallet([{ ...coin, value: 50000000 }]);
+  });
+
+  test.each([true, false])('fixed URI prefill in fiat, satsEnabled=%s', (satsEnabled) => {
+    const utils = require('src/services/wallets/operations/utils').default;
+    const { address: btc, networks } = require('bitcoinjs-lib');
+    const destination = btc.toBase58Check(Buffer.alloc(20, 7), networks.testnet.pubKeyHash);
+    const uri = 'bitcoin:' + destination + '?amount=0.00007000';
+    expect(utils.addressDiff(uri, networks.bitcoin).type).toBeNull();
+    const parsed = utils.addressDiff(uri, networks.testnet);
+    expect(parsed.address).toBe(destination);
+    const params = { address: parsed.address, amountSats: parsed.amountSats, isSendMax: false };
+    Object.assign(mockState.settings, { currencyKind: 'FIAT', satsEnabled });
+    sync([], [], params);
+    expect(keypad().disabled).toBe(true);
+    expect(amount().amount).toBe('4.32');
+    mockState.rate = 100000;
+    show([], [], params);
+    expect(amount().amount).toBe('7.00');
+    toggle();
+    expect(amount().amount).toBe(satsEnabled ? '7000' : '0.00007');
+    toggle();
+    submit([7000]);
+    expect(mockNavigate.mock.lastCall[0].params.addresses).toEqual([destination]);
+  });
+
+  test('manual BTC survives unit changes, rounded fiat and multiple recipients', () => {
+    const params = { isSendMax: false, currentRecipientIdx: 2, totalRecipients: 2 };
+    const prior = [{ address: 'previous', amount: 99 }];
+    mockState.settings.satsEnabled = false;
+    sync([], prior, params);
+    enter('0.00007000');
+    toggle();
+    expect(amount().amount).toBe('4.32');
+    mockState.settings.satsEnabled = true;
+    show([], prior, params);
+    expect(amount().equivalentAmount).toBe('7000');
+    submit([99, 7000]);
+  });
+
+  test('manual sats go to the next recipient without parsing grouped fiat text', () => {
+    sync([], [], { isSendMax: false, totalRecipients: 2 });
+    enter('2000000');
+    toggle();
+    expect(
+      tree.root
+        .findAllByType('KeeperText' as any)
+        .some((node) => node.props.children === '1,234.00')
+    ).toBe(true);
+    act(() => button().primaryCallback());
+    expect(mockNavigate.mock.lastCall[0].params.recipients[0].amount).toBe(2000000);
+    expect(sends()).toHaveLength(0);
+  });
+
+  test('only an explicit fiat edit changes the rounded equivalent', () => {
+    sync([], [], { isSendMax: false });
+    enter('7000');
+    toggle();
+    act(() => keypad().onDeletePressed());
+    enter('2');
+    toggle();
+    expect(amount().amount).toBe('7002');
+    submit([7002]);
+  });
+
+  test('a changed route replaces prefill and cannot reuse an old send callback', () => {
+    sync([], [], { isSendMax: false, amountSats: 7000 });
+    const stale = button().primaryCallback;
+    sync([], [], { isSendMax: false, amountSats: 1 });
+    act(() => stale());
+    expect(sends()).toHaveLength(0);
+    toggle();
+    expect(amount().amount).toBe('0.00');
+    submit([1]);
+  });
+
+  test('custom fee preview and preparation use the same sats as confirmation', () => {
+    const fees = mockState.network.averageTxFees.TESTNET;
+    fees.medium = fees.high = fees.low;
+    sync([], [], { isSendMax: false });
+    enter('7001');
+    toggle();
+    const priority = tree.root.findByType('KeeperModal' as any).props.Content();
+    act(() => priority.props.onOpenCustomPriorityModal());
+    const custom = tree.root.findByType('CustomPriorityModal' as any).props;
+    expect(custom.recipients[0].amount).toBe(7001);
+    act(() => custom.buttonCallback(true, '2'));
+    submit([7001]);
+    const [fee] = mockDispatch.mock.calls.find(
+      ([action]) => action.type === 'CALCULATE_CUSTOM_FEE'
+    );
+    expect(fee.payload.recipients).toEqual(custom.recipients);
+  });
+
+  test.each([100000, undefined])('fiat typing survives a rate update from %p', (initialRate) => {
+    const params = { isSendMax: false };
+    mockState.settings.currencyKind = 'FIAT';
+    mockState.rate = initialRate;
+    sync([], [], params);
+    enter('12');
+    mockState.rate = 100001;
+    show([], [], params);
+    expect(amount().amount).toBe('12');
+    expect(button().primaryDisable).toBe(initialRate === undefined);
+    enter('3');
+    expect(amount().amount).toBe('123');
+    mockState.rate = 200000;
+    show([], [], params);
+    submit([122999]);
+  });
+
+  test('invalid fiat rate cannot reuse a previous valid entry', () => {
+    mockState.settings.currencyKind = 'FIAT';
+    sync([], [], { isSendMax: false });
+    enter('1');
+    expect(button().primaryDisable).toBe(false);
+    mockState.rate = 0;
+    show([], [], { isSendMax: false });
+    enter('2');
+    expect(button().primaryDisable).toBe(true);
+    act(() => button().primaryCallback());
+    expect(sends()).toHaveLength(0);
+  });
+
+  test('Max in fiat prepares the exact post-fee remainder', () => {
+    mockWallet = wallet([{ ...coin, value: 7114 }]);
+    sync();
+    toggle();
+    expect(amount().amount).toBe('4.32');
+    submit([7000]);
+  });
 });

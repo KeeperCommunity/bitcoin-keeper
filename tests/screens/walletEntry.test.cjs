@@ -145,7 +145,7 @@ function fixture(width = 390) {
     'src/services/wallets/enums': {
       EntityKind: { WALLET: 'WALLET', VAULT: 'VAULT', USDT_WALLET: 'USDT_WALLET' },
       VisibilityType: { DEFAULT: 'DEFAULT', HIDDEN: 'HIDDEN' }, WalletType: { DEFAULT: 'DEFAULT' },
-      VaultType: { CANARY: 'CANARY' }, SignerType: { LEDGER: 'LEDGER' }, NetworkType: {}, PaymentInfoKind: { ADDRESS: 'ADDRESS' },
+      VaultType: { CANARY: 'CANARY' }, SignerType: { LEDGER: 'LEDGER' }, NetworkType: {}, PaymentInfoKind: { ADDRESS: 'ADDRESS', PAYMENT_URI: 'PAYMENT_URI' },
     },
     'src/hooks/useWalletAsset': { default: () => ({ getWalletTags: noop, getWalletCardGradient: noop }) },
     'src/hooks/useWalletRefresh': { useWalletRefresh: () => ({ refresh: ([row]) => f.refresh.push(row) }) },
@@ -156,8 +156,8 @@ function fixture(width = 390) {
     'src/hooks/useSignerMap': { default: () => ({}) },
     'src/hooks/useLabelsNew': { default: () => ({}) },
     'src/hooks/useSmallDevices': { default: noop },
-    'src/hooks/useExchangeRates': { default: noop },
-    'src/store/hooks/state-selectors/useCurrencyCode': { default: noop },
+    'src/hooks/useExchangeRates': { default: () => ({ USD: { last: f.rate } }) },
+    'src/store/hooks/state-selectors/useCurrencyCode': { default: () => 'USD' },
     'src/components/ThemedColor/ThemedColor': { default: noop },
     './useSendRefresh': {
       useSendRefresh: (sender) => {
@@ -192,6 +192,9 @@ function fixture(width = 390) {
   }
   mocks['src/constants/responsive'] = load('constants/responsive', mocks);
   mocks['src/hooks/useWallets'] = load('hooks/useWallets', mocks);
+  mocks['src/models/enums/CurrencyKind'] = load('models/enums/CurrencyKind.ts', mocks);
+  mocks['src/utils/bitcoinAmount'] = load('utils/bitcoinAmount.ts', mocks);
+  mocks['../Send/useAmountInput'] = load('screens/Send/useAmountInput.ts', mocks);
   const home = load('screens/Home/components/Wallet/HomeWallet', mocks, '\nexport { WalletCardItem };');
   const details = load('screens/WalletDetails/WalletDetails', mocks).default;
   const cards = load('screens/WalletDetails/components/DetailCards', mocks).default;
@@ -391,6 +394,153 @@ function assertAddress(tree, address) {
   assert.equal(views(tree, './ReceiveQR')[0].qrValue, address);
   assert.equal(views(tree, './ReceiveAddress')[0].address, address);
 }
+
+// Exercise the real URI boundary. Only the synthetic address is valid here.
+function paymentFixture() {
+  const f = fixture();
+  const { mocks } = f;
+  f.rate = 61700;
+  Object.assign(f.state.settings, { currencyKind: 'BITCOIN', satsEnabled: true });
+  const payment = load('services/wallets/operations/paymentURI.ts', {
+    ...mocks, bip21: { default: require('bip21') },
+  });
+  const utils = load('services/wallets/operations/utils.ts', {
+    './paymentURI': payment, '../enums': mocks['src/services/wallets/enums'],
+    'bitcoinjs-lib': { initEccLib() {} }, bip32: { default() {} }, ecpair: { default() {} },
+  }).default;
+  const boundary = mocks['src/services/wallets/operations/utils'].default;
+  utils.isValidAddress = boundary.isValidAddress;
+  Object.assign(boundary, { addressDiff: utils.addressDiff, generatePaymentURI: utils.generatePaymentURI });
+  return f;
+}
+
+test('scan and paste reject malformed URI amounts and retain the exact valid prefill', () => {
+  const f = paymentFixture();
+  const screen = () => f.send({ params: { sender: f.wallet } });
+  const input = () => views(screen(), 'src/components/KeeperTextInput')[0];
+  const scan = (value) => {
+    input().InputRightComponent.props.onPress();
+    f.actions.pop().params.onQrScan(value);
+    assert.equal(f.actions.pop().name, 'Back');
+  };
+  const valid = 'bitcoin:fixture?amount=0.00007000';
+  for (const bad of [valid + '0', valid + '&amount=1', valid + ' ', 'bitcoin:other?amount=1']) {
+    input().onChangeText(valid);
+    scan(bad);
+    assert.equal(input().value, '');
+    input().onChangeText(bad);
+    proceed(screen());
+    assert.equal(f.notices.pop(), translations.error.invalidBitCoinAddress);
+    assert.equal(f.actions.length, 0);
+  }
+  scan(valid);
+  proceed(screen());
+  assert.equal(f.actions.pop().params.amountSats, 7000);
+  input().onChangeText('bitcoin:fixture?label=store');
+  proceed(screen());
+  assert.equal(f.actions.pop().params.amountSats, undefined);
+});
+
+for (const [sats, text] of [[1, '0.00000001'], [99, '0.00000099'], [7000, '0.00007'], [7001, '0.00007001']]) {
+  test('Receive shares the same ' + sats + ' sats after switching to fiat', async () => {
+    const f = paymentFixture();
+    const screen = () => f.receive({ params: { wallet: f.wallet } });
+    views(screen(), 'touch').find((p) => p.testID === 'btn_' + translations.home.requestSpecificAmount).onPress();
+    const content = () => views(screen(), 'src/components/KeeperModal')[0].Content();
+    const details = () => views(content(), '../Send/AmountDetailsInput')[0];
+    for (const key of String(sats)) views(content(), 'src/components/AppNumPad/KeyPadView')[0].onPressNumber(key);
+    const uri = 'bitcoin:fixture?amount=' + text;
+    assertAddress(screen(), 'fixture');
+    details().setLocalCurrencyKind('FIAT');
+    if (sats === 1) assert.equal(details().amount, '0.00');
+    if (sats === 7000) assert.equal(details().amount, '4.32');
+    f.rate = 80000;
+    views(content(), 'src/components/Buttons')[0].primaryCallback();
+    assertAddress(screen(), uri);
+
+    let copied, shared;
+    const address = load('screens/Recieve/ReceiveAddress', {
+      ...f.mocks,
+      'react-native': { ...f.mocks['react-native'], Share: { share: ({ message }) => { shared = message; } } },
+      '@react-native-clipboard/clipboard': { default: { setString: (value) => { copied = value; } } },
+      '@gluestack-ui/themed-native-base': { ...f.mocks['@gluestack-ui/themed-native-base'], Pressable: 'press' },
+    }).default;
+    const controls = address(views(screen(), './ReceiveAddress')[0]);
+    const [copy, share] = views(controls, 'press');
+    copy.onPress();
+    await share.onPress();
+    assert.deepEqual([copied, shared], [uri, uri]);
+  });
+}
+
+for (const initialRate of [100000, undefined]) {
+  test('Receive keeps fiat digits across a rate update from ' + initialRate, () => {
+    const f = paymentFixture();
+    f.state.settings.currencyKind = 'FIAT';
+    f.rate = initialRate;
+    const screen = () => f.receive({ params: { wallet: f.wallet } });
+    views(screen(), 'touch').find((p) => p.testID === 'btn_' + translations.home.requestSpecificAmount).onPress();
+    const content = () => views(screen(), 'src/components/KeeperModal')[0].Content();
+    const press = (key) => views(content(), 'src/components/AppNumPad/KeyPadView')[0].onPressNumber(key);
+    press('1');
+    press('2');
+    f.rate = 100001;
+    assertAddress(screen(), 'fixture');
+    const details = views(content(), '../Send/AmountDetailsInput')[0];
+    assert.equal(details.amount, '12');
+    assert.equal(details.equivalentAmount, initialRate ? '12000' : null);
+    assert.equal(views(content(), 'src/components/Buttons')[0].primaryDisable, !initialRate);
+    press('3');
+    views(content(), 'src/components/Buttons')[0].primaryCallback();
+    assertAddress(screen(), 'bitcoin:fixture?amount=0.00122999');
+  });
+}
+
+test('Receive only replaces the previous payment request on valid confirmation', () => {
+  const f = paymentFixture();
+  f.state.settings.satsEnabled = false;
+  const screen = () => f.receive({ params: { wallet: f.wallet } });
+  const open = () => views(screen(), 'touch').find(
+    (p) => p.testID === 'btn_' + translations.home.requestSpecificAmount
+  ).onPress();
+  const modal = () => views(screen(), 'src/components/KeeperModal')[0];
+  const content = () => modal().Content();
+  const confirm = () => views(content(), 'src/components/Buttons')[0];
+  const details = () => views(content(), '../Send/AmountDetailsInput')[0];
+  const enter = (text) => {
+    for (const key of text) views(content(), 'src/components/AppNumPad/KeyPadView')[0].onPressNumber(key);
+  };
+  open();
+  enter('21000001');
+  assert.equal(confirm().primaryDisable, true);
+  modal().close();
+  assertAddress(screen(), 'fixture');
+
+  open();
+  enter('0.00007000');
+  confirm().primaryCallback();
+  assertAddress(screen(), 'bitcoin:fixture?amount=0.00007');
+  open();
+  details().setLocalCurrencyKind('FIAT');
+  enter('x2');
+  confirm().primaryCallback();
+  const previous = 'bitcoin:fixture?amount=0.00007002';
+  assertAddress(screen(), previous);
+
+  open();
+  enter('x1');
+  assert.equal(confirm().primaryDisable, false);
+  modal().close();
+  assertAddress(screen(), previous);
+  open();
+  assert.equal(details().amount, '4.32');
+  f.rate = 0;
+  enter('x1');
+  assert.equal(confirm().primaryDisable, true);
+  confirm().primaryCallback();
+  modal().close();
+  assertAddress(screen(), previous);
+});
 
 test('page changes clear the previous address on thrown, empty and invalid lookups', () => {
   const f = fixture();

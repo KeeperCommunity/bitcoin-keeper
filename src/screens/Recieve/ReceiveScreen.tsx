@@ -49,16 +49,14 @@ import ErrorDarkIcon from 'src/assets/images/error-dark.svg';
 import useLabelsNew from 'src/hooks/useLabelsNew';
 import { UTXOLabel } from 'src/components/UTXOsComponents/UTXOList';
 import LabelsEditor from '../UTXOManagement/components/LabelsEditor';
-import CurrencyKind from 'src/models/enums/CurrencyKind';
-import useExchangeRates from 'src/hooks/useExchangeRates';
-import useCurrencyCode from 'src/store/hooks/state-selectors/useCurrencyCode';
-import { SATOSHIS_IN_BTC } from 'src/constants/Bitcoin';
+import { satsToBtcText } from 'src/utils/bitcoinAmount';
 import { InteracationMode } from '../Vault/HardwareModalMap';
 import { Vault } from 'src/services/wallets/interfaces/vault';
 import KeyPadView from 'src/components/AppNumPad/KeyPadView';
 import AmountDetailsInput from '../Send/AmountDetailsInput';
 import { getAccountFromSigner } from 'src/utils/utilities';
 import WalletHeader from 'src/components/WalletHeader';
+import { useAmountInput } from '../Send/useAmountInput';
 
 const AddressVerifiableSigners = [
   SignerType.BITBOX02,
@@ -133,8 +131,10 @@ function ReceiveContent({ wallet, onRetry }: { wallet: Wallet | Vault; onRetry: 
   const { width } = useWindowDimensions();
   const [modalVisible, setModalVisible] = useState(false);
   const [labelsModalVisible, setLabelsModalVisible] = useState(false);
-  const [amount, setAmount] = useState('');
-  const [equivalentAmount, setEquivalentAmount] = useState<string | number>('0');
+  const { getInput, entry, setEntry } = useAmountInput();
+  const { sats, details, onPressNumber } = getInput();
+  // A draft, including a failed conversion, must never replace the QR before Confirm.
+  const [confirmedEntry, setConfirmedEntry] = useState<typeof entry>(null);
 
   const { translations } = useContext(LocalizationContext);
   const { common, home, wallet: walletTranslation, vault: vaultTranslations } = translations;
@@ -199,13 +199,6 @@ function ReceiveContent({ wallet, onRetry }: { wallet: Wallet | Vault; onRetry: 
   const { labels: addressLabels } = useLabelsNew({ address: receivingAddress });
   const labels = addressLabels ? addressLabels[receivingAddress] || [] : [];
 
-  const { satsEnabled }: { satsEnabled: boolean } = useAppSelector((state) => state.settings);
-  const currentCurrency = useAppSelector((state) => state.settings.currencyKind);
-  const exchangeRates = useExchangeRates();
-  const currencyCode = useCurrencyCode();
-
-  const [localCurrencyKind, setLocalCurrencyKind] = useState(currentCurrency);
-
   // A write may precede Realm's next render, including while the signer picker is open.
   const readCurrent = () => {
     if (realm.isClosed) return null;
@@ -256,18 +249,11 @@ function ReceiveContent({ wallet, onRetry }: { wallet: Wallet | Vault; onRetry: 
   }, [currentAddressIdx]);
 
   function getReceiveValue() {
-    if (!receivingAddress || !amount || Number(amount) === 0) return receivingAddress;
-    const value = Number(amount);
-    let amountBTC: number;
-    if (localCurrencyKind === CurrencyKind.BITCOIN) {
-      amountBTC = satsEnabled ? value / SATOSHIS_IN_BTC : value;
-    } else {
-      const rate = exchangeRates?.[currencyCode]?.last;
-      if (!(rate > 0)) return null;
-      amountBTC = Math.round((value / rate) * SATOSHIS_IN_BTC) / SATOSHIS_IN_BTC;
-    }
-    if (!Number.isFinite(amountBTC) || amountBTC <= 0) return null;
-    return WalletUtilities.generatePaymentURI(receivingAddress, { amount: amountBTC }).paymentURI;
+    if (!receivingAddress) return null;
+    if (!confirmedEntry?.sats) return receivingAddress;
+    return WalletUtilities.generatePaymentURI(receivingAddress, {
+      amount: satsToBtcText(confirmedEntry.sats),
+    }).paymentURI;
   }
 
   const receiveValue = getReceiveValue();
@@ -301,59 +287,12 @@ function ReceiveContent({ wallet, onRetry }: { wallet: Wallet | Vault; onRetry: 
   }, [wallet]);
 
   function AddAmountContent() {
-    const onPressNumber = (text) => {
-      if (text === 'x') {
-        onDeletePressed();
-        return;
-      }
-      if (text === '.') {
-        if ((localCurrencyKind === CurrencyKind.BITCOIN && satsEnabled) || amount.includes('.')) {
-          return;
-        }
-        if (!amount || amount === '0') {
-          setAmount('0.');
-          return;
-        }
-        setAmount(amount + '.');
-        return;
-      }
-      const maxDecimalPlaces = localCurrencyKind === CurrencyKind.BITCOIN && !satsEnabled ? 8 : 2;
-      if (amount === '0' && text !== '.') {
-        setAmount(text);
-        return;
-      }
-      let newAmount = amount + text;
-      const parts = newAmount.split('.');
-      if (parts[1] && parts[1].length > maxDecimalPlaces) {
-        return;
-      }
-      setAmount(newAmount);
-    };
-
-    const onDeletePressed = () => {
-      if (amount.length <= 1) {
-        setAmount('0');
-        return;
-      }
-      setAmount(amount.slice(0, amount.length - 1));
-    };
-
     return (
       <Box>
-        <AmountDetailsInput
-          amount={amount}
-          currentAmount={amount}
-          setCurrentAmount={setAmount}
-          equivalentAmount={equivalentAmount}
-          setEquivalentAmount={setEquivalentAmount}
-          satsEnabled={satsEnabled}
-          localCurrencyKind={localCurrencyKind}
-          setLocalCurrencyKind={setLocalCurrencyKind}
-          currencyCode={currencyCode}
-        />
+        <AmountDetailsInput {...details} />
         <KeyPadView
           onPressNumber={onPressNumber}
-          onDeletePressed={onDeletePressed}
+          onDeletePressed={() => onPressNumber('x')}
           enableDecimal
           keyColor={`${colorMode}.keyPadText`}
           ClearIcon={colorMode === 'dark' ? <DeleteIcon /> : <DeleteDarkIcon />}
@@ -362,7 +301,10 @@ function ReceiveContent({ wallet, onRetry }: { wallet: Wallet | Vault; onRetry: 
           <Buttons
             fullWidth
             primaryText={common.confirm}
+            primaryDisable={sats === null}
             primaryCallback={() => {
+              if (sats === null) return;
+              setConfirmedEntry(entry);
               setModalVisible(false);
             }}
           />
@@ -626,7 +568,10 @@ function ReceiveContent({ wallet, onRetry }: { wallet: Wallet | Vault; onRetry: 
       <Box style={styles.BottomContainer} backgroundColor={`${colorMode}.primaryBackground`}>
         <TouchableOpacity
           onPress={() => {
-            if (pinAddress()) setModalVisible(true);
+            if (pinAddress()) {
+              setEntry(confirmedEntry);
+              setModalVisible(true);
+            }
           }}
           testID={`btn_${home.requestSpecificAmount}`}
         >

@@ -8,6 +8,7 @@ import {
 } from 'src/constants/Bitcoin';
 import { useAppSelector } from 'src/store/hooks';
 import useCurrencyCode from 'src/store/hooks/state-selectors/useCurrencyCode';
+import { fiatToSatsExact } from 'src/utils/bitcoinAmount';
 import useExchangeRates from './useExchangeRates';
 import CurrencyKind from 'src/models/enums/CurrencyKind';
 
@@ -39,7 +40,11 @@ const useBalance = () => {
   const getFiatCurrencyIcon = (variation: 'light' | 'green' | 'dark' | 'grey') =>
     getFiatIcon(currencyCode, variation);
 
-  const getUsdInSats = (usd: number) => getConvertedAmt(usd, exchangeRates, 'USD', 'BITCOIN', true);
+  const getUsdInSats = (usd: string | number) => {
+    const rate = exchangeRates?.USD?.last;
+    if (typeof rate !== 'number' && typeof rate !== 'string') return null;
+    return fiatToSatsExact(usd, rate) || null;
+  };
 
   return {
     getBalance,

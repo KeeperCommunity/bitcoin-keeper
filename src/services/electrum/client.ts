@@ -677,7 +677,12 @@ export default class ElectrumClient {
     const feePerKB = await client.blockchainEstimatefee(numberOfBlocks); // in bitcoin
     ElectrumClient.assertConnectionGeneration(generation);
     if (feePerKB === -1) return 1;
-    return Math.round((feePerKB / 1024) * 1e8); // feePerByte(sats)
+
+    const rateScale = 1e8 / 1024; // BTC/kB to sats/byte
+    const lowerRate = Math.floor(feePerKB * rateScale);
+    // Compare in BTC/kB so conversion error can't push an exact tie below the midpoint.
+    const midpoint = (lowerRate + 0.5) / rateScale;
+    return feePerKB >= midpoint ? lowerRate + 1 : lowerRate;
   }
 
   public static async broadcast(txHex: string, beforeBroadcast?: () => void) {
